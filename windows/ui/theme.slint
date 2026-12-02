@@ -3,6 +3,12 @@
 // in the brand's navy and sky. Fixed dark palette; there's no wallpaper to
 // take dynamic colour from on a PC.
 
+// Google Sans Flex, the phone app's typeface, built into Bridge.exe (build.rs
+// embeds files), so the PC looks like the phone. SIL Open Font License; the
+// licence ships beside Bridge.exe. One variable file: Slint picks each weight
+// from its weight axis.
+import "fonts/GoogleSansFlex.ttf";
+
 export global Theme {
     // Surfaces
     out property <color> background: #0F1526;
@@ -29,7 +35,7 @@ export global Theme {
     out property <color> bad: #FF8A80;
     out property <color> bad-container: #5E2222;
 
-    out property <string> font: "Segoe UI Variable Text";
+    out property <string> font: "Google Sans Flex";
 }
 
 // A Material Symbol, tinted.

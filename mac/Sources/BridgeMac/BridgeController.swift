@@ -198,6 +198,47 @@ final class BridgeController: ObservableObject {
         mirrorNotifications = defaults.object(forKey: "mirrorNotifications") as? Bool ?? true
         useBluetooth = defaults.object(forKey: "useBluetooth") as? Bool ?? true
         notificationsAnywhere = defaults.bool(forKey: "notificationsAnywhere")
+        watchSleep()
+    }
+
+    // MARK: - Sleep
+
+    /// True from "the Mac is going to sleep" until it fully wakes again.
+    private var sleeping = false
+    private var sleepObservers: [NSObjectProtocol] = []
+
+    /// Lets go of the phone while the Mac sleeps.
+    ///
+    /// A sleeping Mac still wakes for a few seconds now and then (dark wakes),
+    /// and with the link up, every message from the phone woke it: measured at
+    /// about 800 Bluetooth wakes in two days with the lid closed, one every
+    /// ~30 s, which is the phone's heartbeat. It also kept the phone busy: the
+    /// Mac's watchdog, running only in those short wakes, would "miss" the
+    /// phone's answer, drop the link, and redial it later. Nothing the phone
+    /// sends is any use to a Mac that's asleep, so close the link cleanly
+    /// before sleeping and dial again on a real wake. (Dark wakes don't post
+    /// didWake, so they stay quiet.)
+    private func watchSleep() {
+        let center = NSWorkspace.shared.notificationCenter
+        sleepObservers.append(center.addObserver(forName: NSWorkspace.willSleepNotification, object: nil, queue: .main) { [weak self] _ in
+            MainActor.assumeIsolated {
+                guard let self = self else { return }
+                self.sleeping = true
+                if self.bluetoothLinked || self.useBluetooth {
+                    self.appendLog("Mac going to sleep: letting go of the phone until it wakes", source: "bluetooth")
+                }
+                self.bluetoothLink.stop()
+                self.bluetoothLinked = false
+            }
+        })
+        sleepObservers.append(center.addObserver(forName: NSWorkspace.didWakeNotification, object: nil, queue: .main) { [weak self] _ in
+            MainActor.assumeIsolated {
+                guard let self = self else { return }
+                self.sleeping = false
+                self.appendLog("Mac awake: looking for the phone again", source: "bluetooth")
+                self.updateBluetooth()
+            }
+        })
     }
 
     // MARK: - State helpers
@@ -935,6 +976,8 @@ final class BridgeController: ObservableObject {
     private var linkCredentials = ""
 
     func updateBluetooth() {
+        // Asleep: stay off the air until didWake (see watchSleep).
+        if sleeping { return }
         guard useBluetooth, isPaired else {
             bluetoothLink.stop()
             bluetoothLinked = false
@@ -954,7 +997,7 @@ final class BridgeController: ObservableObject {
             phoneTunnelOn = false; phoneDaemonAlive = false
             media = [:]; mediaArt = nil
             phoneBattery = nil; phoneModel = ""; phoneMode = ""; phoneNetwork = ""
-            phoneVersion = ""; phoneUpdate = "none"; phoneIssues = []; phoneKeyExpiresAt = 0
+            phoneVersion = ""; phoneUpdate = "none"; phoneIssues = []; phoneKeyExpiresAt = 0; phoneKeyRenew = "none"
             iconsRequested.removeAll()
         }
         linkCredentials = credentials
@@ -1027,6 +1070,7 @@ final class BridgeController: ObservableObject {
                     self.phoneIssues = issues.split(separator: ",").map(String.init)
                 }
                 if let exp = fields["keyexp"].flatMap(Double.init) { self.phoneKeyExpiresAt = exp / 1000 }
+                if let renew = fields["keyrenew"] { self.phoneKeyRenew = renew }
                 if let keep = fields["keep"] {
                     self.reconcileKeepReady(phoneValue: keep == "1",
                                             phoneChangedAt: Double(fields["keepAt"] ?? "0") ?? 0)
@@ -1113,6 +1157,25 @@ final class BridgeController: ObservableObject {
     }
     /// When the phone's ADB key lapses unless renewed (seconds since 1970), or 0.
     @Published var phoneKeyExpiresAt: Double = 0
+    /// How the phone's latest key renewal went: "none", "busy", "ok", "nowifi",
+    /// "refused" or "failed".
+    @Published var phoneKeyRenew = "none" {
+        didSet {
+            guard phoneKeyRenew != oldValue, phoneKeyRenew != "busy", let note = keyRenewNote else { return }
+            appendLog(note, source: "phone")
+        }
+    }
+    /// What became of Renew Now, in words, while the phone still reports it.
+    var keyRenewNote: String? {
+        switch phoneKeyRenew {
+        case "busy": return "Renewing on the phone…"
+        case "ok": return "Renewed just now."
+        case "nowifi": return "Couldn't renew: the phone needs to be on Wi-Fi."
+        case "refused": return "Couldn't renew: Android no longer trusts Bridge. Set up over USB again."
+        case "failed": return "Couldn't renew. If the phone asks to allow wireless debugging on this network, allow it and try again."
+        default: return nil
+        }
+    }
     /// Which Settings tab to show (menu rows open straight to Updates).
     @Published var settingsTab = "general"
 
@@ -1152,7 +1215,10 @@ final class BridgeController: ObservableObject {
 
     /// Asks the phone to use its ADB key now, which resets Android's expiry timer.
     func renewPhoneKey() {
-        guard bluetoothLinked else { return }
+        guard bluetoothLinked else {
+            appendLog("Renew not sent: the phone isn't linked over Bluetooth", source: "phone")
+            return
+        }
         bluetoothLink.phoneCommand("renew key")
         appendLog("Asked the phone to renew its debugging permission.", source: "phone")
     }

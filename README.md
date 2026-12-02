@@ -88,9 +88,9 @@ Jetpack Compose on the phone, SwiftUI on the Mac, Rust and Slint on Windows, and
 
 | **Component**        | **Technology**                                                                                                | **Description**                                                                            |
 | :------------------- | :------------------------------------------------------------------------------------------------------------ | :----------------------------------------------------------------------------------------- |
-| **Phone app**        | <img src="https://skillicons.dev/icons?i=kotlin,androidstudio,gradle" valign="middle" />                       | Kotlin and Compose (Material 3). Foreground service, in-app ADB client (RSA + TLS), Wi-Fi bootstrap. |
+| **Phone app**        | <img src="https://skillicons.dev/icons?i=kotlin,androidstudio,gradle" valign="middle" />                       | Kotlin and Compose (Material 3 Expressive, Google Sans Flex). Foreground service, in-app ADB client (RSA + TLS), Wi-Fi bootstrap. |
 | **Mac app**          | <img src="https://skillicons.dev/icons?i=swift,apple" valign="middle" />                                       | Swift Package: SwiftUI menu bar, AppKit viewer, AVFoundation and AudioToolbox decoding.    |
-| **Windows app**      | <img src="https://skillicons.dev/icons?i=rust,windows" valign="middle" />                                      | Rust: Slint UI (Material 3), WinRT Bluetooth LE, Media Foundation video, WASAPI audio, tray icon. Built by GitHub Actions. |
+| **Windows app**      | <img src="https://skillicons.dev/icons?i=rust,windows" valign="middle" />                                      | Rust: Slint UI (Material 3, Google Sans Flex), WinRT Bluetooth LE, Media Foundation video, WASAPI audio, tray icon. Built by GitHub Actions. |
 | **Connectivity**     | <img src="https://skillicons.dev/icons?i=rust" valign="middle" />                                              | [iroh](https://github.com/n0-computer/iroh) via `dumbpipe`: QUIC, hole punching, relay fallback. |
 | **Capture & input**  | <img src="https://raw.githubusercontent.com/Genymobile/scrcpy/refs/heads/master/app/data/scrcpy.png" width="40" valign="middle" /> | [scrcpy](https://github.com/Genymobile/scrcpy)'s server, bundled as-is, run by our shell-uid daemon. |
 | **ADB client**       | <img src="https://api.iconify.design/lucide/terminal.svg?color=%234F9CF9" width="36" valign="middle" />        | Adapted from [Shizuku](https://github.com/RikkaApps/Shizuku); talks to the phone's own adbd over loopback. |
@@ -164,13 +164,15 @@ The phone window has a bar beside the picture for Back, Home, Recents, volume, r
 - [x] **File drop:** drag files onto the phone window
 - [x] **Notification mirroring:** works even with USB debugging off
 - [x] **Bluetooth link:** notifications and clipboard travel over BLE when the phone is nearby, so no tunnel has to stay open
-- [x] **Native interfaces:** Material 3 Expressive on the phone, a proper menu and Settings window on the Mac, Material 3 on Windows
+- [x] **Native interfaces:** Material 3 Expressive on the phone, a proper menu and Settings window on the Mac, Material 3 on Windows; Google Sans Flex on the phone and Windows
 - [x] **Windows client:** the same features in Rust; a Mac and a PC can be linked at once
 - [x] **Notification icons:** the phone's app icons on Mac and Windows notifications
 - [x] **Reply from notifications** on the computer, and clearing a notification on one side clears it on the other
 - [x] **Now Playing:** what the phone is playing, with its cover, a seek bar and controls, on the computer
 - [x] **Phone status:** battery, network and mode at a glance
 - [x] **Phone files:** browse the phone's storage and download from it, with search, no mirroring needed; transfers show progress
+- [x] **Health and updates:** problems on the phone show on every app before they break anything, and all three apps update themselves, checked against published checksums
+- [x] **Easy on the battery:** computers let go of the phone while they sleep, and Off can stop everything Bridge left running
 - [ ] **Internet notifications and clipboard on Windows** (the Mac has them)
 - [ ] **Images on the clipboard and Share to Bridge** from the phone
 - [ ] **Auto-pause** when a listed app comes to the foreground
@@ -185,6 +187,7 @@ The phone window has a bar beside the picture for Back, Home, Recents, volume, r
 - [scrcpy](https://github.com/Genymobile/scrcpy): the server does the real work on the phone
 - [iroh](https://github.com/n0-computer/iroh) and [dumbpipe](https://github.com/n0-computer/dumbpipe): connectivity that just works
 - [Shizuku](https://github.com/RikkaApps/Shizuku): the in-app ADB client is adapted from theirs
+- [Google Sans Flex](https://github.com/googlefonts/googlesans-flex): the typeface on the phone and Windows, under the SIL Open Font License
 - [thedjchi's Shizuku fork](https://github.com/thedjchi/Shizuku/wiki): for the TCP-mode-and-intents trick that unlocked the banking-app problem
 - [awesome-readme](https://github.com/matiassingers/awesome-readme#readme): for listing this README among its examples [![Awesome](https://cdn.jsdelivr.net/gh/sindresorhus/awesome@d7305f38d29fed78fa85652e3a63e154dd8e8829/media/badge.svg)](https://github.com/matiassingers/awesome-readme#readme)
 

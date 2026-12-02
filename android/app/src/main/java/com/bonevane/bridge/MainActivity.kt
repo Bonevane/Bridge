@@ -74,6 +74,17 @@ class MainActivity : ComponentActivity() {
                     onLockDown = {
                         Thread { DaemonManager.stop(this, force = true) }.start()
                     },
+                    onStopEverything = {
+                        Thread {
+                            // USB debugging off ends the helper and the clipboard
+                            // server with it (they live in adbd's process group).
+                            TunnelState.log("Stop everything: ${DaemonManager.stop(this, force = true)}")
+                        }.start()
+                        // Android keeps Bridge's notification listener bound
+                        // while access is granted; let go of it until a mode
+                        // is switched on again (setMode rebinds).
+                        runCatching { NotificationService.current?.requestUnbind() }
+                    },
                     onKeepReadyChange = { on ->
                         Prefs.setKeepReady(this, on)
                         if (on) TunnelService.current?.policy?.maybeStart("setting turned on")
@@ -131,11 +142,9 @@ class MainActivity : ComponentActivity() {
         // settings. Starting again is harmless if the link is already up.
         TunnelService.current?.ble?.let { runCatching { it.start() } }
         // Back from Xiaomi's Autostart screen, say: MIUI refused the listener
-        // while Autostart was off and won't try again by itself.
-        if (NotificationRelay.hasAccess(this)) runCatching {
-            android.service.notification.NotificationListenerService.requestRebind(
-                android.content.ComponentName(this, NotificationService::class.java))
-        }
+        // while Autostart was off and won't try again by itself. Not while
+        // Bridge is Off: Stop everything let go of it on purpose.
+        if (Prefs.wantRunning(this)) rebindNotificationListener()
     }
 
     override fun onNewIntent(intent: Intent) {
@@ -155,6 +164,7 @@ class MainActivity : ComponentActivity() {
             Mode.NEARBY -> { Prefs.setTunnelEnabled(this, false); TunnelService.setTunnel(this, false) }
             Mode.ANYWHERE -> { Prefs.setTunnelEnabled(this, true); TunnelService.setTunnel(this, true) }
         }
+        if (mode != Mode.OFF) rebindNotificationListener()
     }
 
     /** The Mac's "Set up over USB" button opens the app with ACTION_START. */
@@ -189,6 +199,13 @@ class MainActivity : ComponentActivity() {
                 TunnelState.log("Key not accepted: ${it.message}")
             }
         }.start()
+    }
+
+    private fun rebindNotificationListener() {
+        if (NotificationRelay.hasAccess(this)) runCatching {
+            android.service.notification.NotificationListenerService.requestRebind(
+                android.content.ComponentName(this, NotificationService::class.java))
+        }
     }
 
     /// Asks for one permission: a runtime prompt where that applies, otherwise

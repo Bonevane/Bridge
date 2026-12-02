@@ -19,6 +19,14 @@ Bridge includes code adapted from:
   Copyright n0, inc. The phone bundles an unmodified dumbpipe binary
   (android/scripts/fetch-dumbpipe.sh) for the tunnel.
 
+- Google Sans Flex (https://github.com/googlefonts/googlesans-flex), SIL Open
+  Font License 1.1. Copyright 2015 The Google Sans Flex Authors. The phone
+  app bundles the font unmodified (android/app/src/main/res/font), and so does
+  the Windows client (windows/ui/fonts, built into Bridge.exe); the licence
+  ships with each (android/app/src/main/assets/licenses, and
+  GoogleSansFlex-OFL.txt beside Bridge.exe). "Google Sans Flex" is
+  a trademark of Google LLC; Bridge isn't affiliated with Google.
+
 - Material Symbols (https://fonts.google.com/icons), Apache License 2.0
   Copyright Google LLC. The Windows client's icons in windows/ui/icons are
   the Rounded style, unmodified apart from a fill colour.

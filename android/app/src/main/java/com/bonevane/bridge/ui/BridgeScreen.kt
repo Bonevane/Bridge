@@ -47,6 +47,21 @@ import androidx.compose.material.icons.rounded.RadioButtonUnchecked
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.RestartAlt
 import androidx.compose.material.icons.rounded.VolumeOff
+import androidx.compose.foundation.Image
+import androidx.compose.foundation.layout.aspectRatio
+import androidx.compose.ui.graphics.ColorFilter
+import androidx.compose.ui.res.painterResource
+import com.bonevane.bridge.AdbToggle
+import com.bonevane.bridge.R
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.lifecycle.repeatOnLifecycle
+import androidx.compose.material3.LocalTextStyle
+import androidx.compose.ui.unit.TextUnit
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.expandVertically
+import androidx.compose.animation.shrinkVertically
 import androidx.compose.material3.CenterAlignedTopAppBar
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilledTonalButton
@@ -110,6 +125,7 @@ fun BridgeScreen(
     onGetReady: () -> Unit,
     onPause: () -> Unit,
     onLockDown: () -> Unit,
+    onStopEverything: () -> Unit,
     onKeepReadyChange: (Boolean) -> Unit,
     onAutostartChange: (Boolean) -> Unit,
     onStatusNotificationSettings: () -> Unit,
@@ -145,12 +161,49 @@ fun BridgeScreen(
     var showLog by remember { mutableStateOf(false) }
 
     // The helper is a shell-uid process; the only way to know it's alive is to
-    // knock on its port. Polled while the screen is showing, off the main thread.
+    // knock on its port. Only while this screen is actually in front of you:
+    // a plain LaunchedEffect kept knocking every 5 s for as long as the
+    // screen existed, in the background and with the phone's screen off,
+    // until Bridge was swiped out of recents (measured: 67 hours of it).
     var helperAlive by remember { mutableStateOf<Boolean?>(null) }
-    LaunchedEffect(tick.intValue) {
-        while (true) {
+    // USB debugging on: Off stops Bridge's service but not this, nor the
+    // helper that lives under it, so the Off card offers to end both.
+    var usbDebugging by remember { mutableStateOf(false) }
+    // Stop everything in progress: USB debugging takes a couple of seconds to
+    // go down, so the card waits with a spinner rather than vanishing and
+    // coming back when the next check still finds the helper up.
+    var stopping by remember { mutableStateOf(false) }
+    // "Start it now" in progress: starting the helper takes ~10 s (wireless
+    // debugging, then the helper itself), so the same spinner, until it's up.
+    var startingHelper by remember { mutableStateOf(false) }
+    LaunchedEffect(startingHelper) {
+        if (!startingHelper) return@LaunchedEffect
+        for (attempt in 1..30) {
+            delay(1_000)
             helperAlive = withContext(Dispatchers.IO) { DaemonManager.isDaemonAlive() }
-            delay(5_000)
+            if (helperAlive == true) break
+        }
+        startingHelper = false
+    }
+    LaunchedEffect(stopping) {
+        if (!stopping) return@LaunchedEffect
+        // Every half-second until both are down, for up to 10 s.
+        for (attempt in 1..20) {
+            delay(500)
+            helperAlive = withContext(Dispatchers.IO) { DaemonManager.isDaemonAlive() }
+            usbDebugging = withContext(Dispatchers.IO) { AdbToggle.isEnabled(context) }
+            if (helperAlive != true && !usbDebugging) break
+        }
+        stopping = false
+    }
+    val lifecycle = LocalLifecycleOwner.current.lifecycle
+    LaunchedEffect(tick.intValue, lifecycle) {
+        lifecycle.repeatOnLifecycle(Lifecycle.State.RESUMED) {
+            while (true) {
+                helperAlive = withContext(Dispatchers.IO) { DaemonManager.isDaemonAlive() }
+                if (mode == Mode.OFF) usbDebugging = withContext(Dispatchers.IO) { AdbToggle.isEnabled(context) }
+                delay(5_000)
+            }
         }
     }
 
@@ -162,10 +215,19 @@ fun BridgeScreen(
         topBar = {
             CenterAlignedTopAppBar(
                 title = {
-                    Text(
-                        "Bridge",
-                        style = MaterialTheme.typography.headlineSmall,
-                        modifier = Modifier.padding(vertical = 10.dp),
+                    // The wordmark from the README banner, cut out of it
+                    // (res/drawable-nodpi/bridge_wordmark.png, white on
+                    // transparent) and tinted here, so it follows Material You
+                    // and dark mode. An image rather than a second font: it's
+                    // a few KB, and it's those exact letters.
+                    Image(
+                        painterResource(R.drawable.bridge_wordmark),
+                        contentDescription = "Bridge",
+                        colorFilter = ColorFilter.tint(MaterialTheme.colorScheme.onSurface),
+                        modifier = Modifier
+                            .padding(vertical = 14.dp)
+                            .height(18.dp)
+                            .aspectRatio(1067f / 118f),
                     )
                 },
                 scrollBehavior = appBar,
@@ -197,6 +259,15 @@ fun BridgeScreen(
 
             // Anything that stops Bridge working, and an update in progress,
             // straight under the state: the two things worth acting on now.
+            // Off, but the helper or USB debugging is still up (Off stops
+            // Bridge's service, not those): offer to end them too.
+            AnimatedVisibility(
+                visible = mode == Mode.OFF && !TunnelState.mirroring && (stopping || helperAlive == true || usbDebugging),
+                enter = fadeIn() + expandVertically(),
+                exit = fadeOut() + shrinkVertically(),
+            ) {
+                StillRunningCard(stopping = stopping, onStop = { stopping = true; onStopEverything() })
+            }
             ProblemsCard(tick.intValue)
             UpdateCard(tick.intValue)
 
@@ -246,16 +317,20 @@ fun BridgeScreen(
                         )
                     }
                 }
-            } else if (keepReady && helperAlive == false && !Prefs.keyLost(context)) {
+            } else if (mode != Mode.OFF && keepReady && (helperAlive == false || startingHelper) && !Prefs.keyLost(context)) {
                 // Typical after a reboot: the setting says "ready", but the
                 // helper died with the phone and can't come back by itself
                 // without Wi-Fi. Say so, instead of leaving "Ready" on screen.
+                // Not when Bridge is Off: a stopped helper is what Off (and
+                // Stop everything) asked for, and nothing would restart it.
                 Notice(
                     icon = Icons.Rounded.RestartAlt,
                     title = "The helper isn't running",
                     body = "Usually because the phone restarted. It comes back on its own on Wi-Fi, " +
                         "or plug into your computer and use Set up over USB.",
-                    action = "Start it now" to onGetReady,
+                    action = "Start it now" to { startingHelper = true; onGetReady() },
+                    busy = startingHelper,
+                    busyLabel = "Starting…",
                 )
             }
 
@@ -430,22 +505,36 @@ private fun HeroCard(
         modifier = Modifier.fillMaxWidth(),
     ) {
         Column(Modifier.padding(24.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-            Text(
-                if (mirroring) "Mirroring" else when (mode) {
-                    Mode.OFF -> "Off"
-                    Mode.NEARBY -> "Nearby"
-                    Mode.ANYWHERE -> "Anywhere"
-                },
-                style = MaterialTheme.typography.displaySmall,
-            )
+            // The mode's icon (the same one as its button below) beside its name.
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                Icon(
+                    if (mirroring) Icons.Rounded.CastConnected else modeIcon(mode),
+                    contentDescription = null,
+                    modifier = Modifier.size(36.dp),
+                )
+                Text(
+                    if (mirroring) "Mirroring" else when (mode) {
+                        Mode.OFF -> "Off"
+                        Mode.NEARBY -> "Nearby"
+                        Mode.ANYWHERE -> "Anywhere"
+                    },
+                    style = MaterialTheme.typography.displaySmall,
+                )
+            }
             Text(
                 if (mirroring) "Your screen is shown on ${sessionBy.ifEmpty { "your computer" }}."
                 else when (mode) {
-                    Mode.OFF -> "Nothing is running."
-                    Mode.NEARBY -> "Bluetooth only: notifications and clipboard reach a computer in the same room."
-                    Mode.ANYWHERE -> status
+                    Mode.OFF -> "Bridge is switched off. Your computers cannot reach this phone."
+                    Mode.NEARBY -> "Bridge can sync notifications and clipboard over Bluetooth. No internet used."
+                    Mode.ANYWHERE -> "Bridge can sync notifications, clipboard, files and mirror screen over the internet from anywhere. Uses a little data."
                 },
                 style = MaterialTheme.typography.bodyLarge,
+            )
+            // The tunnel's own state ("Ready. Waiting for your Mac."), smaller.
+            if (mode == Mode.ANYWHERE && !mirroring) Text(
+                status,
+                style = MaterialTheme.typography.bodyMedium,
+                color = onContainer.copy(alpha = 0.75f),
             )
             if (mirroring) {
                 Spacer(Modifier.height(4.dp))
@@ -485,11 +574,14 @@ private fun HeroCard(
                 }
             }
             Spacer(Modifier.height(12.dp))
+            // Shared by all three labels: shrinks a step whenever one doesn't fit.
+            val fullLabelSize = MaterialTheme.typography.labelLarge.fontSize
+            var labelSize by remember { mutableStateOf(fullLabelSize) }
             SingleChoiceSegmentedButtonRow(Modifier.fillMaxWidth()) {
                 val modes = listOf(
-                    Triple(Mode.OFF, "Off", Icons.Rounded.BluetoothDisabled),
-                    Triple(Mode.NEARBY, "Nearby", Icons.Rounded.Bluetooth),
-                    Triple(Mode.ANYWHERE, "Anywhere", Icons.Rounded.Public),
+                    Triple(Mode.OFF, "Off", modeIcon(Mode.OFF)),
+                    Triple(Mode.NEARBY, "Nearby", modeIcon(Mode.NEARBY)),
+                    Triple(Mode.ANYWHERE, "Anywhere", modeIcon(Mode.ANYWHERE)),
                 )
                 modes.forEachIndexed { i, (m, label, icon) ->
                     SegmentedButton(
@@ -509,13 +601,38 @@ private fun HeroCard(
                     ) {
                         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                             Icon(icon, null, Modifier.size(16.dp))
-                            Text(label, maxLines = 1)
+                            FittedText(label, labelSize) { if (labelSize.value > 10f) labelSize *= 0.92f }
                         }
                     }
                 }
             }
         }
     }
+}
+
+/**
+ * One line of text at [size]; [onOverflow] is told when it doesn't fit. The
+ * mode buttons need it: in Google Sans Flex, which is wider than Roboto, the
+ * icon plus "Anywhere" overflowed a third of a narrow card and lost its last
+ * letter. The buttons share one size, so all three shrink together and the
+ * row stays even.
+ */
+@Composable
+private fun FittedText(text: String, size: TextUnit, onOverflow: () -> Unit) {
+    Text(
+        text,
+        style = LocalTextStyle.current.copy(fontSize = size),
+        maxLines = 1,
+        softWrap = false,
+        onTextLayout = { if (it.hasVisualOverflow) onOverflow() },
+    )
+}
+
+/** One icon per mode, shared by the card's title and its button. */
+private fun modeIcon(mode: Mode): ImageVector = when (mode) {
+    Mode.OFF -> Icons.Rounded.BluetoothDisabled
+    Mode.NEARBY -> Icons.Rounded.Bluetooth
+    Mode.ANYWHERE -> Icons.Rounded.Public
 }
 
 @Composable
@@ -563,23 +680,14 @@ private fun StepRow(number: Int, done: Boolean, title: String, body: String, onC
 }
 
 @Composable
-private fun Notice(icon: ImageVector, title: String, body: String, action: Pair<String, () -> Unit>) {
-    Surface(
-        shape = RoundedCornerShape(24.dp),
-        color = MaterialTheme.colorScheme.tertiaryContainer,
-        contentColor = MaterialTheme.colorScheme.onTertiaryContainer,
-        modifier = Modifier.fillMaxWidth(),
-    ) {
-        Column(Modifier.padding(20.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                Icon(icon, null)
-                Text(title, style = MaterialTheme.typography.titleMedium)
-            }
-            Text(body, style = MaterialTheme.typography.bodyMedium)
-            FilledTonalButton(onClick = action.second) { Text(action.first) }
-        }
-    }
-}
+private fun Notice(
+    icon: ImageVector,
+    title: String,
+    body: String,
+    action: Pair<String, () -> Unit>,
+    busy: Boolean = false,
+    busyLabel: String = "",
+) = AttentionCard(icon, title, body, action.first, action.second, busy, busyLabel)
 
 // MARK: - Notifications
 
@@ -795,8 +903,8 @@ private fun AboutFooter(version: String, onOpen: (String) -> Unit) {
             Text("Bonevane", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.primary,
                  modifier = Modifier.clickable { onOpen("https://github.com/Bonevane") })
             Text("·", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-            Text("bonevane.vercel.app", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.primary,
-                 modifier = Modifier.clickable { onOpen("https://bonevane.vercel.app") })
+            Text("bonevane.dev", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.primary,
+                 modifier = Modifier.clickable { onOpen("https://bonevane.dev") })
         }
     }
 }

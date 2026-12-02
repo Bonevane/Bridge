@@ -21,6 +21,7 @@ mod files;
 mod log;
 mod maintenance;
 mod notify;
+mod power;
 mod protocol;
 mod scrcpy;
 mod session;
@@ -99,6 +100,8 @@ struct App {
     rescan_at: Option<Instant>,
     /// Bluetooth couldn't start (radio off, or not ready yet at login): try again then.
     retry_ble_at: Option<Instant>,
+    /// The PC is asleep: Bluetooth stays off until it wakes (power.rs).
+    pc_asleep: bool,
     /// This PC's Bluetooth radio (kept alive for its change events) and
     /// whether it's on: None until known, or if there's no adapter at all.
     radio: Option<windows::Devices::Radios::Radio>,
@@ -174,6 +177,7 @@ impl App {
             last_tick: Instant::now(),
             rescan_at: None,
             retry_ble_at: None,
+            pc_asleep: false,
             radio: None,
             pc_bluetooth: None,
             no_adapter: false,
@@ -368,6 +372,10 @@ impl App {
     // MARK: - Pairing and Bluetooth
 
     fn start_bluetooth(&mut self) {
+        // Asleep: stay off the air until the PC wakes (see power.rs).
+        if self.pc_asleep {
+            return;
+        }
         if !self.creds.is_paired() || !self.settings.use_bluetooth {
             self.refresh();
             return;
@@ -1305,6 +1313,23 @@ impl App {
                 self.open_files();
                 return;
             }
+            Event::PcSleeping => {
+                self.pc_asleep = true;
+                if let Some(mut b) = self.ble.take() {
+                    b.stop();
+                    self.log("bluetooth", "PC going to sleep: letting go of the phone until it wakes");
+                }
+                self.linked = false;
+                self.retry_ble_at = None;
+                self.rescan_at = None;
+            }
+            Event::PcAwake => {
+                if self.pc_asleep {
+                    self.pc_asleep = false;
+                    self.log("bluetooth", "PC awake: looking for the phone again");
+                    self.start_bluetooth();
+                }
+            }
             Event::Radio(state) => {
                 self.no_adapter = state.is_none();
                 let was = self.pc_bluetooth;
@@ -1898,6 +1923,7 @@ fn main() {
     {
         let mut a = app.borrow_mut();
         a.radio = ble::watch_radio(a.events_tx.clone());
+        power::watch(a.events_tx.clone());
         a.start_bluetooth();
         a.refresh();
     }

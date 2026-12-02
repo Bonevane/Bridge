@@ -34,6 +34,10 @@ jobs:
           Invoke-WebRequest https://dl.google.com/android/repository/platform-tools-latest-windows.zip -OutFile pt.zip
           Expand-Archive pt.zip -DestinationPath pt
           foreach ($f in "adb.exe", "AdbWinApi.dll", "AdbWinUsbApi.dll") { Copy-Item pt/platform-tools/$f target/release/$f }
+      # The font is inside Bridge.exe; its licence has to travel with it.
+      - name: Font licence
+        shell: pwsh
+        run: Copy-Item ui/fonts/GoogleSansFlex-OFL.txt target/release/
       - uses: actions/upload-artifact@v4
         with:
           name: Bridge-windows
@@ -43,3 +47,4 @@ jobs:
             windows/target/release/adb.exe
             windows/target/release/AdbWinApi.dll
             windows/target/release/AdbWinUsbApi.dll
+            windows/target/release/GoogleSansFlex-OFL.txt

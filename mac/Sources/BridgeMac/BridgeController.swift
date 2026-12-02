@@ -198,6 +198,47 @@ final class BridgeController: ObservableObject {
         mirrorNotifications = defaults.object(forKey: "mirrorNotifications") as? Bool ?? true
         useBluetooth = defaults.object(forKey: "useBluetooth") as? Bool ?? true
         notificationsAnywhere = defaults.bool(forKey: "notificationsAnywhere")
+        watchSleep()
+    }
+
+    // MARK: - Sleep
+
+    /// True from "the Mac is going to sleep" until it fully wakes again.
+    private var sleeping = false
+    private var sleepObservers: [NSObjectProtocol] = []
+
+    /// Lets go of the phone while the Mac sleeps.
+    ///
+    /// A sleeping Mac still wakes for a few seconds now and then (dark wakes),
+    /// and with the link up, every message from the phone woke it: measured at
+    /// about 800 Bluetooth wakes in two days with the lid closed, one every
+    /// ~30 s, which is the phone's heartbeat. It also kept the phone busy: the
+    /// Mac's watchdog, running only in those short wakes, would "miss" the
+    /// phone's answer, drop the link, and redial it later. Nothing the phone
+    /// sends is any use to a Mac that's asleep, so close the link cleanly
+    /// before sleeping and dial again on a real wake. (Dark wakes don't post
+    /// didWake, so they stay quiet.)
+    private func watchSleep() {
+        let center = NSWorkspace.shared.notificationCenter
+        sleepObservers.append(center.addObserver(forName: NSWorkspace.willSleepNotification, object: nil, queue: .main) { [weak self] _ in
+            MainActor.assumeIsolated {
+                guard let self = self else { return }
+                self.sleeping = true
+                if self.bluetoothLinked || self.useBluetooth {
+                    self.appendLog("Mac going to sleep: letting go of the phone until it wakes", source: "bluetooth")
+                }
+                self.bluetoothLink.stop()
+                self.bluetoothLinked = false
+            }
+        })
+        sleepObservers.append(center.addObserver(forName: NSWorkspace.didWakeNotification, object: nil, queue: .main) { [weak self] _ in
+            MainActor.assumeIsolated {
+                guard let self = self else { return }
+                self.sleeping = false
+                self.appendLog("Mac awake: looking for the phone again", source: "bluetooth")
+                self.updateBluetooth()
+            }
+        })
     }
 
     // MARK: - State helpers
@@ -935,6 +976,8 @@ final class BridgeController: ObservableObject {
     private var linkCredentials = ""
 
     func updateBluetooth() {
+        // Asleep: stay off the air until didWake (see watchSleep).
+        if sleeping { return }
         guard useBluetooth, isPaired else {
             bluetoothLink.stop()
             bluetoothLinked = false

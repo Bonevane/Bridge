@@ -91,6 +91,9 @@ pub enum Event {
     UpdateState(crate::updater::State),
     /// The new version was started after an update: did it come up?
     UpdateLaunched(Result<(), String>),
+    /// This PC is about to sleep, or has woken (power.rs).
+    PcSleeping,
+    PcAwake,
 }
 
 /// Watches this PC's Bluetooth radio, so the app can say "Bluetooth is off"

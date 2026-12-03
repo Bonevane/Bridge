@@ -89,4 +89,6 @@ dependencies {
     implementation("androidx.activity:activity-compose:1.9.3")
     implementation("androidx.lifecycle:lifecycle-runtime-compose:2.8.7")
     debugImplementation("androidx.compose.ui:ui-tooling")
+    // Plain JVM tests for the text heuristics (Otp.kt); not in the app.
+    testImplementation("junit:junit:4.13.2")
 }

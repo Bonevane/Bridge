@@ -40,7 +40,7 @@ class TicketProvider : ContentProvider() {
         // The pairing secret travels the same shell-only road as the ticket.
         // daemon=1 only if the helper answers *with this secret*: a leftover
         // helper from an older install holds the port but is useless to us.
-        val daemon = DaemonManager.probe(DaemonManager.DAEMON_PORT) != null
+        val daemon = DaemonManager.probe() != null
         return MatrixCursor(arrayOf("ticket", "ready", "status", "secret", "keyOk", "daemon")).apply {
             addRow(arrayOf<Any>(ticket, if (TunnelState.ready) 1 else 0, TunnelState.status,
                                 // A key adbd has since refused is not OK: reporting it as
@@ -50,6 +50,24 @@ class TicketProvider : ContentProvider() {
                                 Prefs.pairSecret(ctx), if (Prefs.adbKeyAuthorized(ctx) && !Prefs.keyLost(ctx) &&
                                     (KeyKeeper.expiresAt(ctx) ?: Long.MAX_VALUE) > System.currentTimeMillis()) 1 else 0,
                                 if (daemon) 1 else 0))
+        }
+    }
+
+    /**
+     * `adb shell content call --uri content://com.bonevane.bridge.ticket --method arm`:
+     * lets the main screen obey Set Up Over USB's START, NEARBY and AUTHORIZE
+     * for the next 10 minutes. Shell only, like the ticket itself.
+     */
+    override fun call(method: String, arg: String?, extras: android.os.Bundle?): android.os.Bundle? {
+        val caller = Binder.getCallingUid()
+        if (caller != SHELL_UID && caller != ROOT_UID) throw SecurityException("Only adb shell may call Bridge")
+        val ctx = context ?: return null
+        return when (method) {
+            "arm" -> {
+                Prefs.setShellArmedUntil(ctx, System.currentTimeMillis() + 10 * 60_000)
+                android.os.Bundle().apply { putString("result", "armed") }
+            }
+            else -> null
         }
     }
 

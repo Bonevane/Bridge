@@ -26,6 +26,16 @@ export struct HealthItem {
     action: string,   // "usb", "renew" or "" (fixed on the phone)
 }
 
+// One code in the Codes window: from a text or email (seconds = -1), or
+// from Authenticator (seconds left in its 30-second step; 0 = expired).
+export struct CodeItem {
+    title: string,
+    detail: string,
+    code: string,
+    seconds: int,
+    mail: bool,
+}
+
 export global AppState {
     in-out property <string> reach-title: "Pair your phone first";
     in-out property <string> reach-detail: "";
@@ -92,6 +102,15 @@ export global AppState {
     callback toggle-phone-tunnel();
     callback set-up-over-usb();
     callback open-files();
+    callback open-codes();
+    // The newest sign-in code from a text or email, while it's fresh.
+    in-out property <bool> code-visible: false;
+    in-out property <string> code-from: "";
+    in-out property <string> code-app: "";
+    in-out property <string> code-text: "";
+    in-out property <bool> code-mail: false;
+    in-out property <bool> code-copied: false;
+    callback copy-code();
     callback pair-from-clipboard();
     callback open-settings();
     callback open-log-folder();
@@ -416,6 +435,30 @@ export component MainWindow inherits Window {
             }
         }
 
+        // A sign-in code that just arrived on the phone, one click from the clipboard.
+        if AppState.code-visible : Card {
+            fill: Theme.primary-container;
+            HorizontalLayout {
+                padding: 14px;
+                spacing: 12px;
+                VerticalLayout {
+                    alignment: center;
+                    Icon { source: AppState.code-mail ? @image-url("icons/mail.svg") : @image-url("icons/message.svg"); tint: Theme.on-primary-container; width: 22px; height: 22px; }
+                }
+                VerticalLayout {
+                    alignment: center;
+                    horizontal-stretch: 1;
+                    spacing: 1px;
+                    Muted { text: AppState.code-from + " code · " + AppState.code-app; color: Theme.on-primary-container; }
+                    Label { text: AppState.code-text; font-size: 22px; font-weight: 700; color: #ffffff; }
+                }
+                VerticalLayout {
+                    alignment: center;
+                    PillButton { text: AppState.code-copied ? "Copied" : "Copy"; kind: "filled"; clicked => { AppState.copy-code(); } }
+                }
+            }
+        }
+
         if AppState.media-visible : NowPlaying {}
 
         // What works right now.
@@ -458,6 +501,14 @@ export component MainWindow inherits Window {
                 subtitle: "Switches the phone's internet tunnel over Bluetooth";
                 clickable: true; enabled: AppState.linked;
                 clicked => { AppState.toggle-phone-tunnel(); }
+                Icon { source: @image-url("icons/chevron-right.svg"); }
+            }
+            Divider {}
+            Tile {
+                icon: @image-url("icons/password.svg"); title: "Codes";
+                subtitle: "Sign-in codes from texts and email, and your Authenticator codes";
+                clickable: true; enabled: AppState.paired;
+                clicked => { AppState.open-codes(); }
                 Icon { source: @image-url("icons/chevron-right.svg"); }
             }
             Divider {}
@@ -938,6 +989,17 @@ export component FilesWindow inherits Window {
     callback open(int);
     callback crumb(int);
     callback filter-changed(string);
+    /// Return in the search box: with "Whole phone", that's when it searches.
+    callback search();
+    /// 0 this folder · 1 the whole phone.
+    in-out property <int> scope: 0;
+    callback scope-changed(int);
+    /// 0 name · 1 date · 2 size · 3 kind; descending; folders on top.
+    in-out property <int> sort-key: 0;
+    in-out property <bool> sort-desc: false;
+    in-out property <bool> folders-first: true;
+    in-out property <bool> searching: false;
+    callback sort-changed();
     callback up();
     callback refresh();
     callback open-downloads();
@@ -977,10 +1039,63 @@ export component FilesWindow inherits Window {
             PillButton { text: "Refresh"; icon: @image-url("icons/refresh-cw.svg"); enabled: !root.loading; clicked => { root.refresh(); } }
         }
 
-        LineEdit {
-            placeholder-text: "Search this folder";
-            text <=> root.filter;
-            edited(t) => { root.filter-changed(t); }
+        HorizontalLayout {
+            spacing: 8px;
+            LineEdit {
+                horizontal-stretch: 1;
+                placeholder-text: root.scope == 1 ? "Search the whole phone" : "Search this folder";
+                text <=> root.filter;
+                edited(t) => { root.filter-changed(t); }
+                accepted(t) => { root.search(); }
+            }
+            Segmented {
+                width: 220px;
+                items: ["This folder", "Whole phone"];
+                current <=> root.scope;
+                changed current => { root.scope-changed(self.current); }
+            }
+        }
+        HorizontalLayout {
+            spacing: 8px;
+            alignment: start;
+            Muted { text: "Sort by"; vertical-alignment: center; font-size: 12px; }
+            for k[i] in ["Name", "Date", "Size", "Kind"] : Rectangle {
+                height: 30px;
+                width: chip-text.preferred-width + 24px;
+                border-radius: 15px;
+                background: root.sort-key == i ? Theme.secondary-container : transparent;
+                border-width: root.sort-key == i ? 0 : 1px;
+                border-color: Theme.outline;
+                chip-text := Text {
+                    text: k; font-family: Theme.font; font-size: 12px; font-weight: 600;
+                    color: root.sort-key == i ? Theme.on-secondary-container : Theme.on-surface-variant;
+                    vertical-alignment: center; horizontal-alignment: center;
+                }
+                TouchArea { clicked => { root.sort-key = i; root.sort-changed(); } }
+            }
+            PillButton {
+                height: 30px;
+                icon: @image-url("icons/sort.svg");
+                kind: "outlined";
+                text: root.sort-key == 1 ? (root.sort-desc ? "Newest first" : "Oldest first")
+                    : root.sort-key == 2 ? (root.sort-desc ? "Largest first" : "Smallest first")
+                    : (root.sort-desc ? "Z to A" : "A to Z");
+                clicked => { root.sort-desc = !root.sort-desc; root.sort-changed(); }
+            }
+            Rectangle {
+                height: 30px;
+                width: ff-text.preferred-width + 24px;
+                border-radius: 15px;
+                background: root.folders-first ? Theme.secondary-container : transparent;
+                border-width: root.folders-first ? 0 : 1px;
+                border-color: Theme.outline;
+                ff-text := Text {
+                    text: "Folders first"; font-family: Theme.font; font-size: 12px; font-weight: 600;
+                    color: root.folders-first ? Theme.on-secondary-container : Theme.on-surface-variant;
+                    vertical-alignment: center; horizontal-alignment: center;
+                }
+                TouchArea { clicked => { root.folders-first = !root.folders-first; root.sort-changed(); } }
+            }
         }
 
         Card {
@@ -1004,6 +1119,124 @@ export component FilesWindow inherits Window {
             spacing: 8px;
             Muted { text: root.status; vertical-alignment: center; horizontal-stretch: 1; }
             PillButton { text: "Open Downloads"; kind: "outlined"; icon: @image-url("icons/folder.svg"); clicked => { root.open-downloads(); } }
+        }
+    }
+}
+
+// A code with its Copy button and, for Authenticator, the seconds it has left.
+component CodeTile inherits Rectangle {
+    in property <CodeItem> item;
+    in property <bool> copied;
+    callback copy();
+    height: 60px;
+    opacity: item.seconds == 0 ? 0.45 : 1;
+    HorizontalLayout {
+        padding-left: 14px;
+        padding-right: 12px;
+        spacing: 12px;
+        if item.seconds < 0 : VerticalLayout {
+            alignment: center;
+            Icon { source: item.mail ? @image-url("icons/mail.svg") : @image-url("icons/message.svg"); tint: Theme.primary; width: 20px; height: 20px; }
+        }
+        VerticalLayout {
+            alignment: center;
+            horizontal-stretch: 1;
+            spacing: 1px;
+            Label { text: item.title; font-size: 14px; overflow: elide; }
+            if item.detail != "" : Muted { text: item.detail; wrap: no-wrap; overflow: elide; }
+        }
+        VerticalLayout {
+            alignment: center;
+            Label { text: item.code; font-size: 16px; font-weight: 700; }
+        }
+        if item.seconds >= 0 : VerticalLayout {
+            alignment: center;
+            Rectangle {
+                width: 26px; height: 26px;
+                border-radius: 13px;
+                border-width: 2px;
+                border-color: item.seconds <= 5 ? Theme.bad : Theme.primary;
+                Text {
+                    text: item.seconds;
+                    font-family: Theme.font; font-size: 11px; font-weight: 600;
+                    color: item.seconds <= 5 ? Theme.bad : Theme.on-surface-variant;
+                    horizontal-alignment: center; vertical-alignment: center;
+                }
+            }
+        }
+        VerticalLayout {
+            alignment: center;
+            PillButton { height: 32px; text: root.copied ? "Copied" : "Copy"; enabled: item.seconds != 0; clicked => { root.copy(); } }
+        }
+    }
+}
+
+// Codes: sign-in codes from the phone's texts and email (Recent), and the
+// ones Google Authenticator is showing, read on the phone when asked.
+export component CodesWindow inherits Window {
+    title: "Codes";
+    preferred-width: 440px;
+    min-width: 340px;
+    preferred-height: 620px;
+    min-height: 360px;
+    background: Theme.background;
+    default-font-family: Theme.font;
+    icon: @image-url("../assets/icon-256.png");
+
+    in-out property <[CodeItem]> recent: [];
+    in-out property <string> recent-empty: "";
+    in-out property <[CodeItem]> accounts: [];
+    /// Shown instead of the accounts: "Reading Authenticator…" or why not.
+    in-out property <string> auth-note: "";
+    in-out property <bool> loading: false;
+    in-out property <bool> can-retry: false;
+    in-out property <string> search: "";
+    in-out property <string> copied: "";
+
+    callback copy(string);
+    callback retry();
+    callback search-changed(string);
+
+    VerticalLayout {
+        padding: 16px;
+        spacing: 8px;
+        SectionTitle { text: "Recent"; }
+        Card {
+            if root.recent.length == 0 : VerticalLayout {
+                padding: 14px;
+                Muted { text: root.recent-empty; font-size: 12px; }
+            }
+            for c[i] in root.recent : VerticalLayout {
+                if i > 0 : Divider {}
+                CodeTile { item: c; copied: root.copied == c.code; copy => { root.copy(c.code); } }
+            }
+        }
+        HorizontalLayout {
+            SectionTitle { text: "Authenticator"; horizontal-stretch: 1; vertical-alignment: center; }
+            if root.loading : Muted { text: "Reading on your phone…"; vertical-alignment: center; }
+        }
+        LineEdit {
+            placeholder-text: "Search accounts";
+            text <=> root.search;
+            edited(t) => { root.search-changed(t); }
+        }
+        Card {
+            vertical-stretch: 1;
+            if root.auth-note != "" : VerticalLayout {
+                padding: 14px;
+                spacing: 10px;
+                Muted { text: root.auth-note; font-size: 12px; }
+                if root.can-retry : HorizontalLayout {
+                    alignment: start;
+                    PillButton { text: "Try again"; icon: @image-url("icons/refresh-cw.svg"); clicked => { root.retry(); } }
+                }
+            }
+            if root.auth-note == "" : ListView {
+                for c[i] in root.accounts : VerticalLayout {
+                    if i > 0 : Divider {}
+                    CodeTile { item: c; copied: root.copied == c.code; copy => { root.copy(c.code); } }
+                }
+            }
         }
     }
 }

@@ -34,6 +34,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.ErrorOutline
 import androidx.compose.material.icons.rounded.Key
 import androidx.compose.material.icons.rounded.KeyOff
+import androidx.compose.material.icons.rounded.Password
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.SystemUpdate
 import androidx.compose.material.icons.rounded.Update
@@ -499,6 +500,48 @@ private fun KeyForeverRow(tick: Int) {
                     ?: run { forever = true }
             }) { Text("Keep forever") }
         },
+        dismissButton = { TextButton(onClick = { confirm = false }) { Text("Cancel") } },
+    )
+}
+
+/**
+ * "Share codes with computers". Turning it on is the one confirmation: after
+ * that, codes reach your paired computers without asking each time.
+ */
+@Composable
+internal fun ShareCodesRow(tick: Int) {
+    val context = LocalContext.current
+    @Suppress("UNUSED_VARIABLE") val t = tick
+    var on by remember(tick) { mutableStateOf(com.bonevane.bridge.Prefs.shareCodes(context)) }
+    var confirm by remember { mutableStateOf(false) }
+    fun set(value: Boolean) {
+        on = value
+        com.bonevane.bridge.Prefs.setShareCodes(context, value)
+        if (!value) com.bonevane.bridge.Codes.forget()
+        Thread { com.bonevane.bridge.TunnelService.current?.ble?.sendStatus() }.start()
+    }
+    SwitchRow(
+        icon = Icons.Rounded.Password,
+        label = "Share codes with computers",
+        detail = if (on) "Sign-in codes from texts and email get a Copy button on your computers, and they can show your Authenticator codes."
+                 else "Codes from texts, email and Authenticator, ready to copy on your computers.",
+        checked = on,
+        onCheckedChange = { value -> if (value) confirm = true else set(false) },
+    )
+    if (confirm) AlertDialog(
+        onDismissRequest = { confirm = false },
+        icon = { Icon(Icons.Rounded.Password, null) },
+        title = { Text("Share codes?") },
+        text = {
+            Text(
+                "Your paired computers will be able to see sign-in codes from texts and email, including " +
+                    "ones Android hides from other apps, and read the codes in Google Authenticator, even " +
+                    "while this phone is locked.\n\n" +
+                    "Anyone using one of those computers could then sign in to your accounts with them. " +
+                    "Only turn this on if you trust every computer paired with this phone."
+            )
+        },
+        confirmButton = { TextButton(onClick = { confirm = false; set(true) }) { Text("Turn on") } },
         dismissButton = { TextButton(onClick = { confirm = false }) { Text("Cancel") } },
     )
 }

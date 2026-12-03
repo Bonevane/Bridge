@@ -434,7 +434,7 @@ object Updater {
         // Silent through the helper (it's shell) when it's there; it also
         // starts its own successor from the new version, so "keep ready"
         // stays ready across the update.
-        if (DaemonManager.probe(DaemonManager.DAEMON_PORT) != null) {
+        if (DaemonManager.probe() != null) {
             installViaHelper(ctx, r, file)
             return
         }
@@ -449,16 +449,13 @@ object Updater {
         Thread.sleep(1_500)
         TunnelService.current?.prepareForUpdate()
         val reply = runCatching {
-            Socket().use { s ->
-                s.connect(InetSocketAddress("127.0.0.1", DaemonManager.DAEMON_PORT), 2_000)
-                s.soTimeout = 60_000
-                val out = s.getOutputStream()
-                out.write((Pairing.authLine(ctx) + "\nINSTALL ${file.length()}\n").toByteArray())
-                file.inputStream().use { it.copyTo(out, 256 * 1024) }
+            val (s, _) = DaemonManager.open(timeoutMs = 60_000, connectMs = 2_000) ?: error("the helper didn't answer")
+            s.use {
+                val out = it.getOutputStream()
+                out.write("INSTALL ${file.length()}\n".toByteArray())
+                file.inputStream().use { f -> f.copyTo(out, 256 * 1024) }
                 out.flush()
-                val input = s.getInputStream().bufferedReader()
-                input.readLine()                           // hello
-                input.readLine().orEmpty()
+                it.getInputStream().bufferedReader().readLine().orEmpty()
             }
         }.getOrElse { "ERR ${it.message}" }
         TunnelState.log("Update via the helper: $reply")
@@ -480,15 +477,9 @@ object Updater {
     }
 
     /** The helper's account of its last `pm install`, e.g. "failed: INSTALL_FAILED_…". */
-    private fun lastHelperInstall(ctx: Context): String? = runCatching {
-        Socket("127.0.0.1", DaemonManager.DAEMON_PORT).use { s ->
-            s.soTimeout = 3_000
-            s.getOutputStream().write((Pairing.authLine(ctx) + "\nLASTINSTALL\n").toByteArray())
-            val input = s.getInputStream().bufferedReader()
-            input.readLine()
-            input.readLine()?.removePrefix("OK ")?.trim()?.takeIf { it.isNotEmpty() }
-        }
-    }.getOrNull()
+    @Suppress("UNUSED_PARAMETER")
+    private fun lastHelperInstall(ctx: Context): String? =
+        DaemonManager.call("LASTINSTALL")?.firstOrNull()?.removePrefix("OK ")?.trim()?.takeIf { it.isNotEmpty() }
 
     private fun installViaAndroid(ctx: Context, r: Release, file: File) {
         val pm = ctx.packageManager

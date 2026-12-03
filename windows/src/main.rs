@@ -17,6 +17,7 @@
 mod audio;
 mod ble;
 mod clipboard;
+mod codes;
 mod files;
 mod log;
 mod maintenance;
@@ -58,6 +59,11 @@ struct App {
     /// Which entries the search box lets through, by index into files_entries.
     files_shown: Vec<usize>,
     files_filter: String,
+    /// Whole-phone search results (paths below files_search_root), when searching the whole phone.
+    files_results: Option<Vec<files::Entry>>,
+    files_search_root: String,
+    /// Codes from texts, email and Authenticator (codes.rs).
+    codes: codes::Codes,
     /// One transfer at a time: dropping ten files queues them rather than
     /// opening ten streams at once.
     transfer_lock: std::sync::Arc<std::sync::Mutex<()>>,
@@ -139,9 +145,12 @@ struct App {
 }
 
 impl App {
-    fn new(window: MainWindow, settings_window: SettingsWindow, files_window: FilesWindow) -> Self {
+    fn new(window: MainWindow, settings_window: SettingsWindow, files_window: FilesWindow, codes_window: CodesWindow) -> Self {
         let (events_tx, events) = mpsc::channel();
         App {
+            codes: codes::Codes::new(codes_window),
+            files_results: None,
+            files_search_root: String::new(),
             window,
             settings_window,
             files_window,
@@ -473,9 +482,107 @@ impl App {
         true
     }
 
+    // MARK: - Codes
+
+    fn open_codes(&mut self) {
+        let _ = self.codes.window.show();
+        if self.codes.load != codes::Load::Ready || self.codes.is_stale() {
+            self.request_codes();
+        }
+        self.codes.render();
+    }
+
+    /// Asks the phone for Authenticator's codes: over Bluetooth when linked,
+    /// else over the tunnel while it's up.
+    fn request_codes(&mut self) {
+        if matches!(self.codes.load, codes::Load::Loading(_)) {
+            return;
+        }
+        if !self.codes.sharing {
+            self.codes.load = codes::Load::Failed("off".into());
+            return;
+        }
+        match &self.ble {
+            Some(b) if self.linked => {
+                let _ = b.send_command("codes");
+            }
+            _ if self.tunnel.is_some() => {
+                let (secret, tx) = (self.creds.secret.clone(), self.events_tx.clone());
+                std::thread::spawn(move || {
+                    let text = match tunnel::control(&secret, "CODES", Duration::from_secs(30)) {
+                        Ok(reply) => reply.strip_prefix("OK ").map(|r| r.replace('\u{1e}', "\n")).unwrap_or_else(|| "err failed".into()),
+                        Err(_) => "err timeout".into(),
+                    };
+                    let _ = tx.send(Event::Codes(text));
+                });
+            }
+            _ => {
+                self.codes.load = codes::Load::Failed("unreachable".into());
+                return;
+            }
+        }
+        self.codes.load = codes::Load::Loading(Instant::now());
+    }
+
+    /// Puts a code on the clipboard (not sent back to the phone), and takes
+    /// it off again after a minute if nothing else was copied since.
+    fn copy_code(&mut self, code: &str) {
+        let code: String = code.chars().filter(|c| !c.is_whitespace()).collect();
+        self.clipboard.set(&code);
+        self.codes.mark_copied(&code);
+        self.render_code_card();
+        if self.codes.visible() {
+            self.codes.render();
+        }
+    }
+
+    fn render_code_card(&self) {
+        let ui = self.window.global::<AppState>();
+        match self.codes.latest() {
+            Some(c) => {
+                ui.set_code_visible(true);
+                ui.set_code_from(c.from.clone().into());
+                ui.set_code_app(c.app.clone().into());
+                ui.set_code_text(codes::spaced(&c.code).into());
+                ui.set_code_mail(c.app.to_lowercase().contains("mail"));
+                ui.set_code_copied(self.codes.copied_code() == Some(c.code.as_str()));
+            }
+            None => ui.set_code_visible(false),
+        }
+    }
+
+    /// Once a second: countdowns, expiry, the next set of codes, and the
+    /// clipboard clean-up.
+    fn codes_tick(&mut self) {
+        if !self.codes.due() {
+            return;
+        }
+        if let Some((code, at)) = self.codes.clear_at.clone() {
+            if Instant::now() >= at {
+                self.codes.clear_at = None;
+                if let Ok(mut c) = arboard::Clipboard::new() {
+                    if c.get_text().ok().as_deref() == Some(code.as_str()) {
+                        let _ = c.clear();
+                    }
+                }
+            }
+        }
+        if self.codes.visible() {
+            if self.codes.load == codes::Load::Ready && self.codes.is_stale() {
+                self.request_codes();
+            }
+            self.codes.render();
+        }
+        self.render_code_card();
+    }
+
     // MARK: - Phone files
 
     fn open_files(&mut self) {
+        let fw = &self.files_window;
+        fw.set_sort_key(self.settings.files_sort);
+        fw.set_sort_desc(self.settings.files_sort_desc);
+        fw.set_folders_first(self.settings.files_folders_first);
         let _ = self.files_window.show();
         let path = self.files_path.clone();
         self.list_files(&path);
@@ -508,8 +615,12 @@ impl App {
 
     fn files_open(&mut self, index: usize) {
         // `index` is a row as shown, which the search box may have narrowed.
-        let Some(entry) = self.files_shown.get(index).and_then(|&i| self.files_entries.get(i)).cloned() else { return };
-        let full = format!("{}/{}", self.files_path.trim_end_matches('/'), entry.name);
+        let source = self.files_results.as_ref().unwrap_or(&self.files_entries);
+        let Some(entry) = self.files_shown.get(index).and_then(|&i| source.get(i)).cloned() else { return };
+        // A search result's name is its path below where the search started.
+        let base = if self.files_results.is_some() { &self.files_search_root } else { &self.files_path };
+        let full = format!("{}/{}", base.trim_end_matches('/'), entry.name);
+        let entry = files::Entry { name: entry.name.rsplit('/').next().unwrap_or(&entry.name).to_string(), ..entry };
         if entry.dir {
             self.list_files(&full);
         } else {
@@ -553,42 +664,88 @@ impl App {
         fw.set_crumbs(std::rc::Rc::new(slint::VecModel::from(crumbs)).into());
         fw.set_at_top(resolved == ROOT);
         fw.set_filter("".into());
+        fw.set_scope(0);
         self.files_filter.clear();
+        self.files_results = None;
         self.files_path = resolved;
         self.files_entries = entries;
         self.render_files();
     }
 
-    /// The listing, narrowed by the search box (case-insensitive, by name).
+    /// The listing (or the whole-phone search results), narrowed by the
+    /// search box and sorted the way the window says.
     fn render_files(&mut self) {
         let needle = self.files_filter.to_lowercase();
-        self.files_shown = (0..self.files_entries.len())
-            .filter(|&i| needle.is_empty() || self.files_entries[i].name.to_lowercase().contains(&needle))
+        let searching_phone = self.files_results.is_some();
+        let source = self.files_results.as_ref().unwrap_or(&self.files_entries);
+        let leaf = |e: &files::Entry| e.name.rsplit('/').next().unwrap_or(&e.name).to_string();
+        let mut shown: Vec<usize> = (0..source.len())
+            .filter(|&i| searching_phone || needle.is_empty() || source[i].name.to_lowercase().contains(&needle))
             .collect();
-        let rows: Vec<FileEntry> = self
-            .files_shown
+        let (key, desc, folders_first) = (self.settings.files_sort, self.settings.files_sort_desc, self.settings.files_folders_first);
+        shown.sort_by(|&a, &b| {
+            let (a, b) = (&source[a], &source[b]);
+            if folders_first && a.dir != b.dir {
+                return b.dir.cmp(&a.dir);
+            }
+            let (an, bn) = (leaf(a).to_lowercase(), leaf(b).to_lowercase());
+            let ext = |n: &str| n.rsplit_once('.').map(|(_, e)| e.to_string()).unwrap_or_default();
+            let order = match key {
+                1 => a.modified_ms.cmp(&b.modified_ms),
+                2 => a.size.cmp(&b.size),
+                3 => ext(&an).cmp(&ext(&bn)),
+                _ => std::cmp::Ordering::Equal,
+            }
+            .then_with(|| an.cmp(&bn));
+            if desc { order.reverse() } else { order }
+        });
+        let rows: Vec<FileEntry> = shown
             .iter()
             .map(|&i| {
-                let e = &self.files_entries[i];
+                let e = &source[i];
                 let when = chrono::DateTime::from_timestamp_millis(e.modified_ms)
                     .map(|d| d.with_timezone(&chrono::Local).format("%-d %b %Y, %H:%M").to_string())
                     .unwrap_or_default();
-                FileEntry {
-                    name: e.name.clone().into(),
-                    detail: if e.dir { when.into() } else { format!("{} · {when}", files::human_size(e.size)).into() },
-                    is_dir: e.dir,
+                let mut detail = if e.dir { when } else { format!("{} · {when}", files::human_size(e.size)) };
+                if searching_phone {
+                    let folder = e.name.rsplit_once('/').map(|(d, _)| d.replace('/', " › ")).unwrap_or_else(|| "Phone storage".into());
+                    detail = format!("{detail} · in {folder}");
                 }
+                FileEntry { name: leaf(e).into(), detail: detail.into(), is_dir: e.dir }
             })
             .collect();
+        let total = source.len();
+        self.files_shown = shown;
         let fw = &self.files_window;
         fw.set_entries(std::rc::Rc::new(slint::VecModel::from(rows)).into());
-        let total = self.files_entries.len();
-        fw.set_status(if total == 0 {
+        fw.set_status(if searching_phone {
+            if total == 0 { "Nothing on the phone matches".into() } else { format!("{total}{} found on the phone", if total >= 500 { "+" } else { "" }).into() }
+        } else if total == 0 {
             "Empty folder".into()
         } else if needle.is_empty() {
             format!("{total} items").into()
         } else {
             format!("{} of {total} items match", self.files_shown.len()).into()
+        });
+    }
+
+    /// Whole-phone search for the words in the search box.
+    fn search_files(&mut self) {
+        let words = self.files_filter.trim().to_string();
+        if self.files_window.get_scope() != 1 || words.is_empty() {
+            self.files_results = None;
+            self.render_files();
+            return;
+        }
+        if !self.mirroring && !self.files_session {
+            self.files_window.set_status("Not connected yet: wait for the folder to load, then search again.".into());
+            return;
+        }
+        self.files_window.set_searching(true);
+        self.files_window.set_status("Searching the phone…".into());
+        let (secret, tx) = (self.creds.secret.clone(), self.events_tx.clone());
+        std::thread::spawn(move || {
+            let _ = tx.send(Event::FilesFound(files::find(&secret, "", &words).map_err(|e| format!("{e:#}"))));
         });
     }
 
@@ -1050,6 +1207,7 @@ impl App {
         }
         self.show_log();   // lines logged from other threads since the last tick
         self.show_media(); // the Now Playing clock
+        self.codes_tick();
         self.watch_session();
         if let Some(w) = &self.mirror_window {
             w.set_bar_awake(self.mirror_pointer.get().elapsed() < Duration::from_secs(3));
@@ -1197,9 +1355,24 @@ impl App {
                             let _ = b.send_command(&format!("icon {}", n.package));
                         }
                     }
+                    if !n.code.is_empty() {
+                        self.codes.add_recent(&n.code, &n.code_from, &n.app);
+                        self.render_code_card();
+                        if self.codes.visible() {
+                            self.codes.render();
+                        }
+                    }
                     notify::show_phone(&n, self.events_tx.clone());
                 }
             }
+            Event::Codes(text) => {
+                self.codes.receive(&text);
+                if let codes::Load::Failed(why) = &self.codes.load {
+                    self.log("codes", &format!("couldn't read Authenticator: {why}"));
+                }
+                self.codes.render();
+            }
+            Event::ToastCopy(code) => self.copy_code(&code),
             Event::NotificationRemoved(id) => {
                 if self.settings.sync_dismiss {
                     notify::remove(id);
@@ -1259,6 +1432,24 @@ impl App {
                     Ok(()) => self.log("notify", &format!("cached the icon for {package}")),
                     Err(e) => self.log("notify", &format!("couldn't cache the icon for {package}: {e}")),
                 }
+            }
+            Event::FilesFound(result) => {
+                self.files_window.set_searching(false);
+                if self.files_window.get_scope() != 1 {
+                    return;   // switched back to This folder meanwhile
+                }
+                match result {
+                    Ok((root, found)) => {
+                        self.files_search_root = root;
+                        self.files_results = Some(found);
+                        self.render_files();
+                    }
+                    Err(e) => {
+                        self.files_window.set_status(format!("Couldn't search: {}", friendly(&e)).into());
+                        self.log("files", &e);
+                    }
+                }
+                return;
             }
             Event::FilesListed(result) => {
                 match result {
@@ -1414,6 +1605,9 @@ impl App {
                 self.phone_status = fields.clone();
                 self.phone_tunnel_on = fields.get("tunnel").map(|v| v == "1").unwrap_or(false);
                 self.phone_paused = fields.get("paused").map(|v| v == "1").unwrap_or(false);
+                if let Some(c) = fields.get("codes") {
+                    self.codes.sharing = c == "1";
+                }
                 if self.connecting && !self.phone_tunnel_on {
                     // Bluetooth came up after Mirror was clicked: now we can see
                     // the tunnel is off, and switch it on.
@@ -1635,7 +1829,8 @@ fn main() {
     let window = MainWindow::new().expect("window");
     let settings_window = SettingsWindow::new().expect("settings window");
     let files_window = FilesWindow::new().expect("files window");
-    let app = Rc::new(RefCell::new(App::new(window.clone_strong(), settings_window.clone_strong(), files_window.clone_strong())));
+    let codes_window = CodesWindow::new().expect("codes window");
+    let app = Rc::new(RefCell::new(App::new(window.clone_strong(), settings_window.clone_strong(), files_window.clone_strong(), codes_window.clone_strong())));
 
     // Tray: left-click shows the window; the menu has Open, Settings and Quit.
     let menu = tray_icon::menu::Menu::new();
@@ -1697,6 +1892,15 @@ fn main() {
         ui.on_set_up_over_usb(move || a.borrow_mut().set_up_over_usb());
         let a = app.clone();
         ui.on_open_files(move || a.borrow_mut().open_files());
+        let a = app.clone();
+        ui.on_open_codes(move || a.borrow_mut().open_codes());
+        let a = app.clone();
+        ui.on_copy_code(move || {
+            let mut app = a.borrow_mut();
+            if let Some(code) = app.codes.latest().map(|c| c.code.clone()) {
+                app.copy_code(&code);
+            }
+        });
         let a = app.clone();
         ui.on_pair_from_clipboard(move || a.borrow_mut().pair_from_clipboard());
         let a = app.clone();
@@ -1852,6 +2056,24 @@ fn main() {
         });
     }
 
+    // Codes window callbacks. Closing it just hides it.
+    {
+        let a = app.clone();
+        codes_window.on_copy(move |code| a.borrow_mut().copy_code(&code));
+        let a = app.clone();
+        codes_window.on_retry(move || {
+            let mut app = a.borrow_mut();
+            app.request_codes();
+            app.codes.render();
+        });
+        let a = app.clone();
+        codes_window.on_search_changed(move |t| {
+            let mut app = a.borrow_mut();
+            app.codes.search = t.to_string();
+            app.codes.render();
+        });
+    }
+
     // Files window callbacks. Closing it just hides it.
     {
         let a = app.clone();
@@ -1864,6 +2086,29 @@ fn main() {
         files_window.on_filter_changed(move |t| {
             let mut app = a.borrow_mut();
             app.files_filter = t.to_string();
+            if app.files_filter.trim().is_empty() {
+                app.files_results = None;
+            }
+            // Whole phone searches on Return; This folder narrows as you type.
+            if app.files_results.is_none() {
+                app.render_files();
+            }
+        });
+        let a = app.clone();
+        files_window.on_search(move || a.borrow_mut().search_files());
+        let a = app.clone();
+        files_window.on_scope_changed(move |_| {
+            let mut app = a.borrow_mut();
+            app.files_results = None;
+            app.search_files();
+        });
+        let a = app.clone();
+        files_window.on_sort_changed(move || {
+            let mut app = a.borrow_mut();
+            app.settings.files_sort = app.files_window.get_sort_key();
+            app.settings.files_sort_desc = app.files_window.get_sort_desc();
+            app.settings.files_folders_first = app.files_window.get_folders_first();
+            app.settings.save();
             app.render_files();
         });
         let a = app.clone();

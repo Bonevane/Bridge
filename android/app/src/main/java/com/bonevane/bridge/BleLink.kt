@@ -88,6 +88,8 @@ class BleLink(private val context: Context) {
         const val TYPE_MEDIA: Byte = 9
         /** Album art for Now Playing: "<key>\t<base64 JPEG>". */
         const val TYPE_ART: Byte = 10
+        /** Authenticator codes, in answer to "codes": see [Codes.authenticator]. */
+        const val TYPE_CODES: Byte = 11
 
         /** Conservative: the default ATT MTU is 23, of which 3 bytes are overhead. */
         private const val MIN_PAYLOAD = 20
@@ -457,7 +459,9 @@ class BleLink(private val context: Context) {
                 // When adbd will forget Bridge's key, so the computers can say "in 2 days".
                 " keyexp=${KeyKeeper.expiresAt(context) ?: 0}" +
                 // How a renewal is going, which is all a computer's Renew button can show.
-                " keyrenew=${KeyKeeper.renewReport()}"
+                " keyrenew=${KeyKeeper.renewReport()}" +
+                // "Share codes with computers": whether the Codes window may ask.
+                " codes=${if (Prefs.shareCodes(context)) 1 else 0}"
         )
     }
 
@@ -803,6 +807,10 @@ class BleLink(private val context: Context) {
                     TunnelService.setTunnel(context, false, remember = false)
                 }
                 "status" -> sendStatus()        // probes, and "what's your state?"
+                // The Codes window: Authenticator's codes, read by the helper (a few seconds).
+                "codes" -> Thread({
+                    sendTo(peer, TYPE_CODES, Codes.authenticator(context, "the ${peer.name ?: peer.label}"))
+                }, "codes").start()
                 // The refresh button: everything again, Now Playing and its cover included.
                 "sync" -> {
                     sendStatus()

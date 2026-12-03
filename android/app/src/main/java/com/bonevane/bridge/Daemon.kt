@@ -47,6 +47,8 @@ object Daemon {
 
     private class Session(val scid: String, val process: Process, val audio: LocalSocket, val control: LocalSocket)
     private val sessions = ConcurrentHashMap<String, Session>()
+    /** Handed on to a successor after an update (shell to shell, never through adbd). */
+    @Volatile private var pairSecret = ""
 
     @JvmStatic
     fun main(args: Array<String>) {
@@ -55,11 +57,16 @@ object Daemon {
         val pid = android.os.Process.myPid()
         log("started uid=$uid pid=$pid")
 
-        // Handed over by whoever spawned us (the app, or the Mac over USB). Any
-        // app on the phone can reach this loopback port, so without this the
-        // shell uid would be a gift to whoever asked first.
+        // Any app on the phone can reach this loopback port, so without the
+        // pairing secret the shell uid would be a gift to whoever asked first.
+        // A computer over USB (real adbd) and a predecessor after an update
+        // hand it over in the environment; the app doesn't (its adbd might be
+        // an impostor), so then fetch it from TicketProvider, which only
+        // answers the shell user, i.e. us.
         val secret = System.getenv("BRIDGE_SECRET")?.takeIf { it.isNotBlank() }
-            ?: run { log("refusing to start without BRIDGE_SECRET"); System.exit(2); return }
+            ?: secretFromApp()
+            ?: run { log("refusing to start: no pairing secret"); System.exit(2); return }
+        pairSecret = secret
 
         // reuseAddress: a successor spawned by install() binds this port a
         // second after its predecessor exits, before the kernel has let go.
@@ -72,16 +79,26 @@ object Daemon {
             Thread {
                 runCatching {
                     s.soTimeout = 3000
-                    val auth = readLine(s.getInputStream())
-                    val presented = auth?.takeIf { it.startsWith("AUTH ") }?.substring(5)?.trim().orEmpty()
-                    if (!java.security.MessageDigest.isEqual(secret.toByteArray(), presented.toByteArray())) {
-                        s.getOutputStream().write("ERR unauthorized\n".toByteArray())
-                        log("refused a connection: bad or missing secret")
+                    // Both sides prove the secret without sending it (see
+                    // DaemonManager.open): the app learns this is the real
+                    // helper, and we learn it's the real app.
+                    val challenge = nonce()
+                    s.getOutputStream().write("bridge-challenge $challenge\n".toByteArray())
+                    s.getOutputStream().flush()
+                    val words = readLine(s.getInputStream())?.split(' ').orEmpty()
+                    if (words.size != 3 || words[0] != "PROVE" ||
+                        !java.security.MessageDigest.isEqual(hmac(secret, "app:$challenge").toByteArray(), words[1].toByteArray())) {
+                        // A plain connect-and-close is a liveness check; only log real attempts.
+                        if (words.isNotEmpty()) {
+                            s.getOutputStream().write("ERR unauthorized\n".toByteArray())
+                            log("refused a connection: it couldn't prove the pairing secret")
+                        }
                         return@runCatching
                     }
                     val up = (System.currentTimeMillis() - started) / 1000
                     val apk = System.getenv("CLASSPATH") ?: "?"
-                    s.getOutputStream().write("bridge-daemon uid=$uid pid=$pid up=${up}s apk=$apk\n".toByteArray())
+                    val proof = hmac(secret, "helper:${words[2]}")
+                    s.getOutputStream().write("bridge-daemon uid=$uid pid=$pid up=${up}s apk=$apk proof=$proof\n".toByteArray())
                     s.getOutputStream().flush()
                     handle(s)
                 }.onFailure { log("connection error: $it") }
@@ -103,6 +120,11 @@ object Daemon {
             "CLIP" -> clip(s)
             "PUSH" -> push(s, rest)
             "LIST" -> list(s, rest.trim())
+            "FIND" -> find(s, rest)
+            // Only the app asks these (computers can't reach them: ControlProxy
+            // relays just the stream commands), and only with "Share codes" on.
+            "NOTIFTEXT" -> notifText(s, rest.trim())
+            "AUTHCODES" -> authCodes(s)
             "ENDSESSIONS" -> endSessions(s)
             "PULL" -> pull(s, rest.trim())
             "INSTALL" -> install(s, rest.trim().toLongOrNull() ?: 0)
@@ -288,6 +310,195 @@ object Daemon {
         s.getOutputStream().write(out.toString().toByteArray()); s.getOutputStream().flush()
     }
 
+    /**
+     * FIND <dir>\t<words>: files and folders under <dir> (all of shared storage
+     * when empty) whose name contains every word, case-insensitively. Same
+     * lines as LIST, except the name is the path below <dir>, so the computer
+     * can say where each one lives. Hidden folders and Android/ (other apps'
+     * data) are skipped, and it stops at 500 matches or 8 seconds.
+     */
+    private fun find(s: Socket, args: String) {
+        val dir = inStorage(args.substringBefore('\t').trim())?.takeIf { it.isDirectory }
+            ?: run { reply(s, "ERR not a folder in shared storage"); return }
+        val words = args.substringAfter('\t', "").lowercase().split(' ').filter { it.isNotBlank() }
+        if (words.isEmpty()) { reply(s, "ERR nothing to search for"); return }
+        val out = StringBuilder("OK ${dir.path}\n")
+        val deadline = System.currentTimeMillis() + 8_000
+        var found = 0
+        val queue = ArrayDeque(listOf(dir))
+        while (queue.isNotEmpty() && found < 500 && System.currentTimeMillis() < deadline) {
+            val d = queue.removeFirst()
+            for (f in d.listFiles() ?: continue) {
+                if (f.name.startsWith('.') || '\t' in f.name || '\n' in f.name) continue
+                if (f.isDirectory && f.path == "$STORAGE_ROOT/Android") continue
+                if (f.isDirectory) queue.add(f)
+                val name = f.name.lowercase()
+                if (words.all { it in name }) {
+                    out.append(if (f.isDirectory) 'd' else 'f').append('\t')
+                        .append(if (f.isDirectory) 0 else f.length()).append('\t')
+                        .append(f.lastModified()).append('\t').append(f.path.removePrefix(dir.path + "/")).append('\n')
+                    if (++found >= 500) break
+                }
+            }
+        }
+        out.append('\n')
+        s.getOutputStream().write(out.toString().toByteArray()); s.getOutputStream().flush()
+    }
+
+    /**
+     * NOTIFTEXT <key>: "OK <title>\t<text>" of one notification, unredacted.
+     * Android 15+ hides code-bearing notifications from ordinary listeners,
+     * but `dumpsys notification --noredact` shows the shell user everything.
+     */
+    private fun notifText(s: Socket, key: String) {
+        if (key.isEmpty()) { reply(s, "ERR no key"); return }
+        val dump = runCatching {
+            ProcessBuilder("dumpsys", "notification", "--noredact").redirectErrorStream(true).start()
+                .inputStream.bufferedReader().readText()
+        }.getOrElse { reply(s, "ERR dumpsys: ${it.message}"); return }
+        val start = dump.indexOf("key=$key:").takeIf { it >= 0 }
+            ?: dump.indexOf("key=$key").takeIf { it >= 0 }
+            ?: run { reply(s, "ERR not found"); return }
+        val end = dump.indexOf("NotificationRecord(", start).let { if (it < 0) dump.length else it }
+        val record = dump.substring(start, end)
+        fun extra(name: String): String? {
+            val at = record.indexOf("android.$name=").takeIf { it >= 0 } ?: return null
+            val open = record.indexOf('(', at).takeIf { it >= 0 } ?: return null
+            // The value runs to the line that starts the next extra (or closes the bundle).
+            val next = Regex("""\n\s+(android\.[\w.]+=|[\w.]+=|\})""").find(record, open)?.range?.first ?: record.length
+            return record.substring(open + 1, next).trimEnd().removeSuffix(")")
+                .replace('\t', ' ').replace('\n', ' ').trim()
+        }
+        val title = extra("title").orEmpty()
+        val text = listOfNotNull(extra("bigText"), extra("text")).maxByOrNull { it.length }.orEmpty()
+        reply(s, "OK $title\t$text")
+    }
+
+    /**
+     * AUTHCODES: the codes Google Authenticator is showing right now, read even
+     * while the phone is locked. "OK <unix ms>" then "<account>\t<code>" lines,
+     * then an empty line; or "ERR <why>".
+     *
+     * How: scrcpy-server makes a private virtual display (the lock screen
+     * doesn't cover it) and starts Authenticator there; `uiautomator dump`
+     * reads the screen's text (FLAG_SECURE blanks the picture, not the text).
+     * Then the display is closed, which closes Authenticator with it. Nothing
+     * is shown on the phone's own screen, and the video is thrown away.
+     */
+    @Synchronized private fun authCodes(s: Socket) {
+        val jar = findJar() ?: run { reply(s, "ERR scrcpy jar not found"); return }
+        val pm = runCatching {
+            ProcessBuilder("pm", "path", AUTHENTICATOR).start().inputStream.bufferedReader().readText()
+        }.getOrDefault("")
+        if (!pm.contains("package:")) { reply(s, "ERR noapp"); return }
+
+        val scid = "%08x".format((Math.random() * 0x7fffffff).toInt())
+        val logFile = File("/data/local/tmp/bridge-codes.log")
+        val args = listOf(
+            "app_process", "/", "com.genymobile.scrcpy.Server", SCRCPY_VERSION,
+            "scid=$scid", "tunnel_forward=true", "audio=false", "control=false",
+            "send_device_meta=false", "send_dummy_byte=false", "send_frame_meta=false",
+            // Tall and at a low density, so ~40 accounts fit without
+            // scrolling (it took the phone's own density otherwise, and only
+            // 9 fit); slow and cheap, since nobody watches it.
+            "new_display=1080x3600/160", "max_fps=2", "video_bit_rate=500000",
+            "power_on=false", "cleanup=false", "log_level=info"
+        )
+        val process = ProcessBuilder(args).apply {
+            environment()["CLASSPATH"] = jar
+            redirectErrorStream(true); redirectOutput(logFile)
+        }.start()
+        val video = connectLocal("scrcpy_$scid")
+        // The screen dump holds every code for a moment, so it goes in a
+        // folder only the shell user can open, not loose in /data/local/tmp.
+        val private = File("/data/local/tmp/bridge-private").apply {
+            mkdirs()
+            setReadable(false, false); setWritable(false, false); setExecutable(false, false)
+            setReadable(true, true); setWritable(true, true); setExecutable(true, true)
+        }
+        val xml = File(private, "codes.xml")
+        try {
+            if (video == null) { reply(s, "ERR the hidden screen didn't start"); return }
+            Thread { runCatching { val b = ByteArray(64 * 1024); while (video.inputStream.read(b) >= 0) {} } }
+                .apply { isDaemon = true }.start()
+            val display = (1..50).firstNotNullOfOrNull {
+                Regex("""New display: .*\(id=(\d+)\)""").find(runCatching { logFile.readText() }.getOrDefault(""))
+                    ?.groupValues?.get(1)?.toIntOrNull() ?: run { Thread.sleep(100); null }
+            }
+            if (display == null) { reply(s, "ERR the hidden screen didn't start"); return }
+            // scrcpy's server has no "start this app" option (its desktop
+            // client does that itself), so open Authenticator on the hidden
+            // screen the way the shell can: am start --display.
+            runCatching {
+                ProcessBuilder("am", "start", "--display", "$display", "-W", "-n", "$AUTHENTICATOR/.main.MainActivity")
+                    .redirectErrorStream(true).start().waitFor()
+            }
+            // Wait for Authenticator to draw its list, then read it; scroll for more if it's long.
+            val codes = LinkedHashMap<String, String>()
+            var lastSize = -1
+            var tries = 0
+            val giveUpAt = System.currentTimeMillis() + 12_000
+            while (tries++ < 12 && System.currentTimeMillis() < giveUpAt) {
+                runCatching { ProcessBuilder("uiautomator", "dump", xml.path).redirectErrorStream(true).start().waitFor() }
+                val dump = runCatching { xml.readText() }.getOrDefault("")
+                xml.delete()
+                if (!dump.contains("package=\"$AUTHENTICATOR\"")) { Thread.sleep(300); continue }
+                val read = parseAuthenticator(dump)
+                if (read.isEmpty()) { Thread.sleep(300); continue }
+                read.forEach { (name, code) -> codes.putIfAbsent(name, code) }
+                val scrolls = Regex("""otp_recycler_view"[^>]*scrollable="true"""").containsMatchIn(dump)
+                if (!scrolls || codes.size == lastSize) break
+                lastSize = codes.size
+                // A long list: scroll the hidden screen and read again until nothing new shows up.
+                runCatching {
+                    ProcessBuilder("input", "-d", "$display", "swipe", "540", "3300", "540", "300", "250").start().waitFor()
+                }
+                Thread.sleep(400)
+            }
+            if (codes.isEmpty()) {
+                reply(s, "ERR nocodes")
+                log("authenticator: no codes read (locked by its own screen lock, or no accounts)")
+                return
+            }
+            val out = StringBuilder("OK ${System.currentTimeMillis()}\n")
+            codes.forEach { (name, code) -> out.append(name).append('\t').append(code).append('\n') }
+            out.append('\n')
+            s.getOutputStream().write(out.toString().toByteArray()); s.getOutputStream().flush()
+            log("authenticator: read ${codes.size} codes")
+        } finally {
+            runCatching { video?.close() }
+            process.destroy()
+            xml.delete()
+        }
+    }
+
+    private const val AUTHENTICATOR = "com.google.android.apps.authenticator2"
+
+    /** Account names and codes from a uiautomator dump of Authenticator's list. */
+    private fun parseAuthenticator(xml: String): List<Pair<String, String>> {
+        fun unescape(t: String) = t.replace("&amp;", "&").replace("&lt;", "<").replace("&gt;", ">")
+            .replace("&quot;", "\"").replace("&apos;", "'").replace("&#10;", " ")
+        val nodes = Regex("""<node [^>]*>""").findAll(xml).map { m ->
+            val tag = m.value
+            val id = Regex("""resource-id="([^"]*)"""").find(tag)?.groupValues?.get(1).orEmpty()
+            val text = Regex(""" text="([^"]*)"""").find(tag)?.groupValues?.get(1).orEmpty()
+            id to unescape(text)
+        }.toList()
+        val out = mutableListOf<Pair<String, String>>()
+        var name: String? = null
+        for ((id, text) in nodes) {
+            when {
+                id.endsWith("/otp_name") -> name = text.trim()
+                id.endsWith("/otp_code") -> {
+                    val code = text.filter { it.isDigit() }
+                    if (name != null && code.length in 6..10) out += name.replace('\t', ' ') to code
+                    name = null
+                }
+            }
+        }
+        return out
+    }
+
     /** PULL <file>: "OK <size>", then exactly that many bytes. */
     private fun pull(s: Socket, path: String) {
         val f = inStorage(path)?.takeIf { it.isFile && it.canRead() }
@@ -355,7 +566,7 @@ object Daemon {
                 ProcessBuilder("pm", "path", "com.bonevane.bridge").start()
                     .inputStream.bufferedReader().readLine()?.substringAfter("package:")?.trim()
             }.getOrNull()
-            val secret = System.getenv("BRIDGE_SECRET").orEmpty()
+            val secret = pairSecret
             if (!newApk.isNullOrEmpty()) {
                 log("starting the new helper from $newApk")
                 val cmd = "(BRIDGE_SECRET=$secret CLASSPATH=$newApk exec setsid app_process / " +
@@ -442,9 +653,37 @@ object Daemon {
         s.getOutputStream().write("$line\n".toByteArray()); s.getOutputStream().flush()
     }
 
+    /** The pairing secret, from TicketProvider's shell-only `secret` column. */
+    private fun secretFromApp(): String? {
+        repeat(10) {
+            val out = runCatching {
+                ProcessBuilder("content", "query", "--uri", "content://com.bonevane.bridge.ticket/ticket", "--projection", "secret")
+                    .redirectErrorStream(true).start().inputStream.bufferedReader().readText()
+            }.getOrDefault("")
+            Regex("""secret=([0-9a-f]{64})""").find(out)?.groupValues?.get(1)?.let { return it }
+            Thread.sleep(500)
+        }
+        return null
+    }
+
+    private fun hmac(secret: String, message: String): String {
+        val mac = javax.crypto.Mac.getInstance("HmacSHA256")
+        mac.init(javax.crypto.spec.SecretKeySpec(secret.toByteArray(), "HmacSHA256"))
+        return mac.doFinal(message.toByteArray()).joinToString("") { "%02x".format(it) }
+    }
+
+    private fun nonce(): String = ByteArray(16).also { java.security.SecureRandom().nextBytes(it) }
+        .joinToString("") { "%02x".format(it) }
+
+    /**
+     * One line, at most 64 KB: before the proof, anyone may send anything,
+     * and an endless "line" must not run the helper out of memory.
+     * (PUSH/INSTALL names and FIND words are far shorter.)
+     */
     private fun readLine(input: InputStream): String? {
         val sb = StringBuilder()
         while (true) {
+            if (sb.length >= 64 * 1024) return null
             val c = runCatching { input.read() }.getOrElse { return null }
             if (c < 0) return if (sb.isEmpty()) null else sb.toString()
             if (c == '\n'.code) return sb.toString()

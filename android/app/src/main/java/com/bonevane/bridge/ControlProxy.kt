@@ -18,7 +18,7 @@ import java.net.Socket
  *    "MODE keep|lock" sets the keep-ready choice; "STATUS".
  *
  * Careful: streams are matched on their first four bytes, so no control command
- * may begin with VIDE, AUDI, CTRL, CLIP, INST, PUSH, LIST, PULL or NOTI.
+ * may begin with VIDE, AUDI, CTRL, CLIP, INST, PUSH, LIST, PULL, FIND or NOTI.
  *    Replies are one line: "OK …" or "ERR …".
  *
  * One ticket and one port carry everything, so the Mac's Connect button can
@@ -32,8 +32,17 @@ class ControlProxy(private val ctx: Context) {
 
     private var server: ServerSocket? = null
 
+    /** Whether Bridge itself holds the port the tunnel delivers to. */
+    val isListening: Boolean get() = server?.let { it.isBound && !it.isClosed } == true
+
     fun start() {
-        val s = ServerSocket(PORT, 8, InetAddress.getByName("127.0.0.1"))
+        if (isListening) return
+        // reuseAddress: Bridge restarting quickly mustn't find its own old
+        // socket still being let go of and give up on the port.
+        val s = ServerSocket().apply {
+            reuseAddress = true
+            bind(java.net.InetSocketAddress(InetAddress.getByName("127.0.0.1"), PORT), 8)
+        }
         server = s
         Thread({
             while (!s.isClosed) {
@@ -66,7 +75,7 @@ class ControlProxy(private val ctx: Context) {
                 n += r
             }
             when (String(head)) {
-                "VIDE", "AUDI", "CTRL", "CLIP", "INST", "PUSH", "LIST", "PULL" -> pipeToDaemon(it, head)   // daemon streams
+                "VIDE", "AUDI", "CTRL", "CLIP", "INST", "PUSH", "LIST", "PULL", "FIND" -> pipeToDaemon(it, head)   // daemon streams
                 "NOTI" -> notifications(it)
                 else -> control(it, head)
             }
@@ -93,14 +102,9 @@ class ControlProxy(private val ctx: Context) {
     }
 
     private fun pipeToDaemonInner(client: Socket, head: ByteArray) {
-        val daemon = runCatching { Socket("127.0.0.1", DaemonManager.DAEMON_PORT) }
-            .getOrElse { TunnelState.log("session stream refused: daemon not running"); return }
+        val (daemon, _) = DaemonManager.open(timeoutMs = 0)
+            ?: run { TunnelState.log("session stream refused: no genuine helper running"); return }
         daemon.use {
-            it.getOutputStream().write((Pairing.authLine(ctx) + "\n").toByteArray())
-            it.getOutputStream().flush()
-            if (readLine(it.getInputStream(), 200)?.startsWith("bridge-daemon") != true) {
-                TunnelState.log("session stream refused: the helper rejected the pairing secret"); return
-            }
             it.getOutputStream().write(head)
             val t = Thread { pump(it.getInputStream(), client.getOutputStream()); runCatching { client.shutdownOutput() } }
             t.start()
@@ -197,23 +201,9 @@ class ControlProxy(private val ctx: Context) {
                 Prefs.setKeepReady(ctx, keep)
                 reply("OK mode=${if (keep) "keep" else "lock"}")
             }
-            // Experiment: can the *app* (normal uid) touch the clipboard in the
-            // background? Android 10+ normally refuses. Names avoid the stream
-            // prefixes CLIP/PUSH/NOTI.
-            "CBGET" -> {
-                val cm = ctx.getSystemService(android.content.ClipboardManager::class.java)
-                val text = runCatching { cm.primaryClip?.getItemAt(0)?.coerceToText(ctx)?.toString() }
-                    .getOrElse { "EXCEPTION ${it.javaClass.simpleName}" }
-                reply("OK read=${text ?: "<null>"}")
-            }
-            "CBSET" -> {
-                val value = line.substringAfter(' ', "")
-                val ok = runCatching {
-                    ctx.getSystemService(android.content.ClipboardManager::class.java)
-                        .setPrimaryClip(android.content.ClipData.newPlainText("Bridge", value)); true
-                }.getOrElse { false }
-                reply("OK wrote=$ok")
-            }
+            // Authenticator's codes, as over Bluetooth, on one line: the
+            // answer's lines are joined with the record separator (U+001E).
+            "CODES" -> reply("OK " + Codes.authenticator(ctx, "a computer over the tunnel").replace('\n', '\u001e'))
             "STATUS" -> {
                 val adb = AdbToggle.isEnabled(ctx)
                 val paused = TunnelService.current?.policy?.isPaused ?: false

@@ -357,6 +357,7 @@ fun BridgeScreen(
                         onCheckedChange = { keepReady = it; onKeepReadyChange(it) },
                     )
                 }
+                item { ShareCodesRow(tick.intValue) }
                 item { ActionRow(Icons.Rounded.PlayArrow, "Get ready now", "Start the helper so your computer can connect", onGetReady) }
                 item { ActionRow(Icons.Rounded.Lock, "Turn USB debugging off now", null, onLockDown) }
                 keyRows(tick.intValue)

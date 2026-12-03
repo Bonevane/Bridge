@@ -21,8 +21,12 @@ pub struct Entry {
 /// One folder of the phone's shared storage. Empty path = the top.
 /// Returns the folder's real path (as the phone resolved it) and its entries.
 pub fn list(secret: &str, path: &str) -> Result<(String, Vec<Entry>)> {
-    let mut s = Stream::open(secret, Duration::from_secs(20))?;
-    s.write_all(format!("LIST {path}\n").as_bytes())?;
+    entries(secret, &format!("LIST {path}\n"), Duration::from_secs(20))
+}
+
+fn entries(secret: &str, command: &str, timeout: Duration) -> Result<(String, Vec<Entry>)> {
+    let mut s = Stream::open(secret, timeout)?;
+    s.write_all(command.as_bytes())?;
     let head = s.read_line()?;
     let Some(resolved) = head.strip_prefix("OK ") else { bail!("phone: {head}") };
     let resolved = resolved.to_string();
@@ -57,6 +61,13 @@ pub fn list(secret: &str, path: &str) -> Result<(String, Vec<Entry>)> {
     }
     s.close();
     Ok((resolved, entries))
+}
+
+/// Everything under `dir` (all of shared storage when empty) whose name
+/// contains every word. Names come back as paths below the resolved `dir`.
+pub fn find(secret: &str, dir: &str, words: &str) -> Result<(String, Vec<Entry>)> {
+    let words = words.replace(['\t', '\n', '\r'], " ");
+    entries(secret, &format!("FIND {dir}\t{words}\n"), Duration::from_secs(30))
 }
 
 /// Where downloads land: the user's Downloads folder.

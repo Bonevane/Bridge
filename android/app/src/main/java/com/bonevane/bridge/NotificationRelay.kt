@@ -85,12 +85,54 @@ class NotificationService : NotificationListenerService() {
 
         val extras = n.extras
         val title = extras.getCharSequence(Notification.EXTRA_TITLE)?.toString().orEmpty()
-        val text = (extras.getCharSequence(Notification.EXTRA_TEXT)
-            ?: extras.getCharSequence(Notification.EXTRA_BIG_TEXT))?.toString().orEmpty()
+        val text = fullText(extras)
         if (title.isBlank() && text.isBlank()) return
+        val replyable = NotificationRelay.replyAction(n) != null
+        val pkg = sbn.packageName
 
-        NotificationRelay.post(app, title, text, sbn.packageName, sbn.key,
-            replyable = NotificationRelay.replyAction(n) != null, clearable = sbn.isClearable)
+        if (!Prefs.shareCodes(this)) {
+            NotificationRelay.post(app, title, text, pkg, sbn.key, replyable = replyable, clearable = sbn.isClearable)
+            return
+        }
+        // Android 15+ hides code-bearing notifications from listeners like this
+        // one ("Sensitive notification content hidden"). The helper, as the
+        // shell user, may read the real text; ask it, off the main thread.
+        if (Otp.isRedacted(text) || Otp.isRedacted(title)) {
+            val key = sbn.key
+            val clearable = sbn.isClearable
+            Thread({
+                val real = DaemonManager.notificationText(key)
+                val (t, x) = real ?: (title to text)
+                if (real == null) TunnelState.log("A code from $app is hidden by Android, and the helper isn't running to read it")
+                NotificationRelay.post(app, t, x, pkg, key, replyable = replyable, clearable = clearable,
+                    code = Otp.find(n, pkg, app, t, x))
+            }, "otp-unredact").start()
+            return
+        }
+        NotificationRelay.post(app, title, text, pkg, sbn.key, replyable = replyable, clearable = sbn.isClearable,
+            code = Otp.find(n, pkg, app, title, text))
+    }
+
+    /**
+     * The whole text, not just the collapsed first line. EXTRA_TEXT is what
+     * the shade shows folded up; the "read more" part lives elsewhere
+     * depending on the style the app used:
+     *  - BigTextStyle (Gmail, banks, most apps): EXTRA_BIG_TEXT
+     *  - MessagingStyle (chat apps): EXTRA_MESSAGES, newest last
+     *  - InboxStyle (summaries of several items): EXTRA_TEXT_LINES
+     * Whichever is longest wins, so a style that only repeats the short
+     * line never hides a fuller one.
+     */
+    private fun fullText(extras: android.os.Bundle): String {
+        val short = extras.getCharSequence(Notification.EXTRA_TEXT)?.toString().orEmpty()
+        val big = extras.getCharSequence(Notification.EXTRA_BIG_TEXT)?.toString().orEmpty()
+        @Suppress("DEPRECATION")
+        val message = extras.getParcelableArray(Notification.EXTRA_MESSAGES)
+            ?.lastOrNull()?.let { (it as? android.os.Bundle)?.getCharSequence("text")?.toString() }
+            .orEmpty()
+        val lines = extras.getCharSequenceArray(Notification.EXTRA_TEXT_LINES)
+            ?.joinToString(" · ") { it.toString().trim() }.orEmpty()
+        return listOf(short, big, message, lines).maxBy { it.trim().length }.trim()
     }
 }
 
@@ -127,14 +169,16 @@ object NotificationRelay {
     /**
      * One notification as a single line, tab separated: app, title, text,
      * package (for its icon), id (for reply/dismiss), flags ("r" = can be
-     * replied to, "c" = can be cleared).
+     * replied to, "c" = can be cleared), and when it carries a sign-in code
+     * (only with "Share codes" on), the code and who it's from.
      */
     fun post(app: String, title: String, text: String, pkg: String = "", key: String? = null,
-             replyable: Boolean = false, clearable: Boolean = true) {
+             replyable: Boolean = false, clearable: Boolean = true, code: Otp.Found? = null) {
         fun clean(s: String) = s.replace('\t', ' ').replace('\n', ' ').trim()
         val id = key?.let { idFor(it) } ?: 0
         val flags = (if (replyable) "r" else "") + (if (clearable) "c" else "")
-        val line = "${clean(app)}\t${clean(title)}\t${clean(text)}\t${clean(pkg)}\t$id\t$flags"
+        var line = "${clean(app)}\t${clean(title)}\t${clean(text)}\t${clean(pkg)}\t$id\t$flags"
+        if (code != null) line += "\t${code.code}\t${clean(code.from)}"
         subscribers.forEach { runCatching { it(line) } }
     }
 

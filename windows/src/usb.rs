@@ -115,6 +115,9 @@ fn flow(events: &Sender<Event>) -> Result<Credentials> {
     crate::log!("usb", "setting up {} ({serial})", phone.name);
 
     progress(events, "Starting Bridge on your phone…");
+    // The phone only obeys START (and later NEARBY, AUTHORIZE) once the shell
+    // has armed it through its shell-only provider.
+    run(&adb, &["-s", serial, "shell", "content", "call", "--uri", "content://com.bonevane.bridge.ticket", "--method", "arm"]);
     let launch = run(&adb, &["-s", serial, "shell", "am", "start", "-n", ACTIVITY, "-a", "com.bonevane.bridge.START"]);
     if launch.contains("does not exist") {
         bail!("The Bridge app isn't installed on the phone yet.");

@@ -26,8 +26,8 @@ android {
         applicationId = "com.bonevane.bridge"
         minSdk = 30
         targetSdk = 35
-        versionCode = 8
-        versionName = "0.3.4"
+        versionCode = 9
+        versionName = "0.3.5"
         // The bundled dumbpipe binary is arm64 only (every modern phone, including your Pixel).
         ndk { abiFilters += "arm64-v8a" }
     }
@@ -89,4 +89,6 @@ dependencies {
     implementation("androidx.activity:activity-compose:1.9.3")
     implementation("androidx.lifecycle:lifecycle-runtime-compose:2.8.7")
     debugImplementation("androidx.compose.ui:ui-tooling")
+    // Plain JVM tests for the text heuristics (Otp.kt); not in the app.
+    testImplementation("junit:junit:4.13.2")
 }

@@ -66,14 +66,10 @@ class ClipboardWatcher(private val ble: () -> BleLink?) {
             return
         }
         complainedAboutDaemon = false
-        val s = Socket()
-        s.connect(InetSocketAddress("127.0.0.1", DaemonManager.DAEMON_PORT), 3000)
+        val (s, _) = DaemonManager.open(timeoutMs = 0, connectMs = 3000) ?: return
         socket = s
         val input = DataInputStream(s.getInputStream())
         val output = s.getOutputStream()
-
-        output.write((Pairing.authLine(AppContext.value) + "\n").toByteArray()); output.flush()
-        if (readLine(input).startsWith("bridge-daemon").not()) { s.close(); return }   // the daemon's hello
         output.write("CLIP\n".toByteArray()); output.flush()
         if (readLine(input) != "OK") { s.close(); return }
         TunnelState.log("Watching the clipboard for changes")

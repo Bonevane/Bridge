@@ -48,7 +48,16 @@ object Pairing {
             "AES",
         )
         private var sendCounter = 0L
+        /**
+         * Replay guard: the highest counter received, and which of the 64
+         * below it have been seen. A repeat is dropped; a message that arrives
+         * a little out of order still gets through.
+         */
+        private var recvHighest = -1L
+        private var recvSeen = 0L
 
+        // Synchronized: two threads sealing at once must never get the same counter.
+        @Synchronized
         fun seal(plain: ByteArray): ByteArray {
             val nonce = ByteArray(12)
             nonce[0] = if (phoneSide) 1 else 2
@@ -59,15 +68,33 @@ object Pairing {
             return nonce + cipher.doFinal(plain)
         }
 
+        @Synchronized
         fun open(sealed: ByteArray): ByteArray? {
             if (sealed.size < 12 + 16) return null
             val nonce = sealed.copyOfRange(0, 12)
             if (nonce[0] != (if (phoneSide) 2 else 1).toByte()) return null   // must be the other side's stream
-            return runCatching {
+            val plain = runCatching {
                 val cipher = javax.crypto.Cipher.getInstance("AES/GCM/NoPadding")
                 cipher.init(javax.crypto.Cipher.DECRYPT_MODE, key, javax.crypto.spec.GCMParameterSpec(128, nonce))
                 cipher.doFinal(sealed, 12, sealed.size - 12)
-            }.getOrNull()
+            }.getOrNull() ?: return null
+            // Only once it's proven genuine does it move the window.
+            var counter = 0L
+            for (i in 4 until 12) counter = (counter shl 8) or (nonce[i].toLong() and 0xff)
+            when {
+                recvHighest < 0 -> { recvHighest = counter; recvSeen = 1 }
+                counter > recvHighest -> {
+                    val shift = counter - recvHighest
+                    recvSeen = if (shift >= 64) 1 else (recvSeen shl shift.toInt()) or 1
+                    recvHighest = counter
+                }
+                else -> {
+                    val back = recvHighest - counter
+                    if (back >= 64 || recvSeen and (1L shl back.toInt()) != 0L) return null   // a replay, or too old to tell
+                    recvSeen = recvSeen or (1L shl back.toInt())
+                }
+            }
+            return plain
         }
     }
 }

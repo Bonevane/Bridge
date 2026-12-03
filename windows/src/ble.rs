@@ -60,6 +60,10 @@ pub enum Event {
     Art { key: String, jpeg: Vec<u8> },
     /// From a toast (notify.rs): reply typed, or swiped away.
     ToastReply { id: u32, text: String },
+    /// A toast's Copy code button.
+    ToastCopy(String),
+    /// The phone's answer to "codes" (see protocol::Kind::Codes).
+    Codes(String),
     ToastDismissed(u32),
     /// An app icon the phone sent: package and PNG bytes.
     Icon { package: String, png: Vec<u8> },
@@ -72,6 +76,8 @@ pub enum Event {
     UsbDone(Result<crate::store::Credentials, String>),
     /// Phone files (files.rs): a folder listing, transfer progress, and the outcome.
     FilesListed(Result<(String, Vec<crate::files::Entry>), String>),
+    /// A whole-phone search: where it started, and what matched.
+    FilesFound(Result<(String, Vec<crate::files::Entry>), String>),
     /// Transfer progress: what's moving, and how far (0.0 to 1.0).
     FileProgress(String, f32),
     FileDone(Result<String, String>),
@@ -716,7 +722,7 @@ fn receive(bytes: &[u8], link: &Arc<Mutex<Link>>, events: &Sender<Event>, secret
     if !l.verified {
         return; // nothing from an unverified phone counts
     }
-    let text = match l.crypto.as_ref() {
+    let text = match l.crypto.as_mut() {
         Some(c) => match c.open(&raw) {
             Some(p) => String::from_utf8_lossy(&p).into_owned(),
             None => {
@@ -753,6 +759,9 @@ fn receive(bytes: &[u8], link: &Arc<Mutex<Link>>, events: &Sender<Event>, secret
                     let _ = events.send(Event::Icon { package: package.to_string(), png });
                 }
             }
+        }
+        Kind::Codes => {
+            let _ = events.send(Event::Codes(text));
         }
         Kind::Clipboard => {
             let _ = events.send(Event::Clipboard(text));

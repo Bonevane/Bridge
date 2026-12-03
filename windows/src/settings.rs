@@ -27,6 +27,10 @@ pub struct Settings {
     pub update_retry_after: i64,
     /// The newest version already announced in a notification.
     pub update_announced: String,
+    /// Phone files: sort by 0 name · 1 date · 2 size · 3 kind, which way, folders on top.
+    pub files_sort: i32,
+    pub files_sort_desc: bool,
+    pub files_folders_first: bool,
 }
 
 impl Default for Settings {
@@ -50,6 +54,9 @@ impl Default for Settings {
             update_checked_at: 0,
             update_retry_after: 0,
             update_announced: String::new(),
+            files_sort: 0,
+            files_sort_desc: false,
+            files_folders_first: true,
         }
     }
 }
@@ -89,6 +96,9 @@ impl Settings {
                 "update_checked_at" => s.update_checked_at = n,
                 "update_retry_after" => s.update_retry_after = n,
                 "update_announced" => s.update_announced = v.trim_matches('"').to_string(),
+                "files_sort" => s.files_sort = (n as i32).clamp(0, 3),
+                "files_sort_desc" => s.files_sort_desc = b,
+                "files_folders_first" => s.files_folders_first = b,
                 _ => {}
             }
         }
@@ -98,12 +108,13 @@ impl Settings {
     pub fn save(&self) {
         let _ = std::fs::create_dir_all(crate::store::data_dir());
         let text = format!(
-            "{{\n  \"launch_at_login\": {},\n  \"use_bluetooth\": {},\n  \"mirror_notifications\": {},\n  \"notifications_anywhere\": {},\n  \"sync_clipboard\": {},\n  \"background_clipboard\": {},\n  \"keep_ready\": {},\n  \"keep_ready_changed_at\": {},\n  \"max_size\": {},\n  \"bitrate_mbps\": {},\n  \"turn_screen_off\": {},\n  \"mute_phone\": {},\n  \"sync_dismiss\": {},\n  \"update_checks\": {},\n  \"update_checked_at\": {},\n  \"update_retry_after\": {},\n  \"update_announced\": \"{}\"\n}}\n",
+            "{{\n  \"launch_at_login\": {},\n  \"use_bluetooth\": {},\n  \"mirror_notifications\": {},\n  \"notifications_anywhere\": {},\n  \"sync_clipboard\": {},\n  \"background_clipboard\": {},\n  \"keep_ready\": {},\n  \"keep_ready_changed_at\": {},\n  \"max_size\": {},\n  \"bitrate_mbps\": {},\n  \"turn_screen_off\": {},\n  \"mute_phone\": {},\n  \"sync_dismiss\": {},\n  \"update_checks\": {},\n  \"update_checked_at\": {},\n  \"update_retry_after\": {},\n  \"update_announced\": \"{}\",\n  \"files_sort\": {},\n  \"files_sort_desc\": {},\n  \"files_folders_first\": {}\n}}\n",
             self.launch_at_login, self.use_bluetooth, self.mirror_notifications, self.notifications_anywhere,
             self.sync_clipboard, self.background_clipboard, self.keep_ready, self.keep_ready_changed_at,
             self.max_size, self.bitrate_mbps, self.turn_screen_off, self.mute_phone, self.sync_dismiss,
             self.update_checks, self.update_checked_at, self.update_retry_after,
-            self.update_announced.replace('"', "")
+            self.update_announced.replace('"', ""),
+            self.files_sort, self.files_sort_desc, self.files_folders_first
         );
         let _ = std::fs::write(path(), text);
         apply_launch_at_login(self.launch_at_login);

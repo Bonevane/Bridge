@@ -376,7 +376,11 @@ final class BridgeController: ObservableObject {
 
             phase = .working("Starting Bridge on your phone...")
             let launch = await background {
-                Shell.run(adb, ["-s", usbSerial, "shell", "am", "start", "-n", activity, "-a", startAction], timeout: 10)
+                // The phone only obeys START (and later NEARBY, AUTHORIZE) once
+                // the shell has armed it through its shell-only provider.
+                _ = Shell.run(adb, ["-s", usbSerial, "shell", "content", "call", "--uri",
+                                    "content://com.bonevane.bridge.ticket", "--method", "arm"], timeout: 10)
+                return Shell.run(adb, ["-s", usbSerial, "shell", "am", "start", "-n", activity, "-a", startAction], timeout: 10)
             }
             appendLog(launch.output, source: "adb")
             if launch.output.contains("does not exist") {
@@ -718,6 +722,34 @@ final class BridgeController: ObservableObject {
         }
     }
 
+    // MARK: - Codes
+
+    private var codesWindow: CodesWindow?
+
+    /// Recent codes from texts and email, and Authenticator's, read on request.
+    func openCodes() {
+        let window = codesWindow ?? CodesWindow()
+        codesWindow = window
+        window.show()
+    }
+
+    /// Asks the phone for Authenticator's codes: over Bluetooth when it's
+    /// linked, else over a tunnel that's already up. False if neither.
+    func requestCodes() -> Bool {
+        if bluetoothLinked {
+            bluetoothLink.requestCodes()
+            return true
+        }
+        let port = localPort
+        guard TCPStream.portOpen(port) else { return false }
+        Task {
+            let reply = await background { Control.send("CODES", port: port, timeout: 30) }
+            let text = reply.map { $0.hasPrefix("OK ") ? String($0.dropFirst(3)).replacingOccurrences(of: "\u{1e}", with: "\n") : "err failed" }
+            PhoneCodes.shared.receive(text ?? "err timeout")
+        }
+        return true
+    }
+
     // MARK: - Phone files
 
     private var filesWindow: PhoneFilesWindow?
@@ -1005,13 +1037,16 @@ final class BridgeController: ObservableObject {
             Task { @MainActor in
                 guard let self = self else { return }
                 self.bluetoothState = state
-                // A fresh link: the phone has no idea what's open here yet.
-                if state == .linked {
-                    self.twins.report(force: true); self.iconsRequested.removeAll()
-                    // Who we are, in our own words: the phone's Bluetooth name
-                    // for a Mac is often just "Mac".
-                    self.bluetoothLink.hello(name: Self.computerName)
-                }
+            }
+        }
+        // A fresh (or re-verified) link: the phone has no idea what's open here yet.
+        bluetoothLink.onVerified = { [weak self] in
+            Task { @MainActor in
+                guard let self = self else { return }
+                self.twins.report(force: true); self.iconsRequested.removeAll()
+                // Who we are, in our own words: the phone's Bluetooth name
+                // for a Mac is often just "Mac".
+                self.bluetoothLink.hello(name: Self.computerName)
             }
         }
         bluetoothLink.onRemoved = { [weak self] id in
@@ -1040,6 +1075,10 @@ final class BridgeController: ObservableObject {
                 }
             }
         }
+        bluetoothLink.onCodes = { text in
+            Task { @MainActor in PhoneCodes.shared.receive(text) }
+        }
+        PhoneCodes.shared.request = { [weak self] in self?.requestCodes() ?? false }
         bluetoothLink.onIcon = { [weak self] package, png in
             Task { @MainActor in
                 NotificationBridge.cacheIcon(png, for: package)
@@ -1071,6 +1110,7 @@ final class BridgeController: ObservableObject {
                 }
                 if let exp = fields["keyexp"].flatMap(Double.init) { self.phoneKeyExpiresAt = exp / 1000 }
                 if let renew = fields["keyrenew"] { self.phoneKeyRenew = renew }
+                if let codes = fields["codes"] { PhoneCodes.shared.sharing = codes == "1" }
                 if let keep = fields["keep"] {
                     self.reconcileKeepReady(phoneValue: keep == "1",
                                             phoneChangedAt: Double(fields["keepAt"] ?? "0") ?? 0)
@@ -1118,6 +1158,9 @@ final class BridgeController: ObservableObject {
         let package = parts.count > 3 ? parts[3] : ""
         let id = parts.count > 4 ? Int(parts[4]) ?? 0 : 0
         let flags = parts.count > 5 ? parts[5] : ""
+        // A sign-in code, when the phone's "Share codes" is on: code, then who it's for.
+        let code = parts.count > 6 ? parts[6] : ""
+        if !code.isEmpty { PhoneCodes.shared.addRecent(code: code, from: parts.count > 7 ? parts[7] : "", app: parts[0]) }
         // First notification from an app: ask the phone for its icon (a small
         // PNG over Bluetooth, cached for good). This one goes out without it.
         if !package.isEmpty, !NotificationBridge.hasIcon(for: package), bluetoothLinked, !iconsRequested.contains(package) {
@@ -1125,7 +1168,7 @@ final class BridgeController: ObservableObject {
             bluetoothLink.requestIcon(package)
         }
         NotificationBridge.post(app: parts[0], title: parts[1], body: parts[2], package: package,
-                                id: id, replyable: flags.contains("r") && bluetoothLinked)
+                                id: id, replyable: flags.contains("r") && bluetoothLinked, code: code)
     }
 
     /// A reply typed into a phone notification here.

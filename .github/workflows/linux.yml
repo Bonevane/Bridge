@@ -1,0 +1,79 @@
+name: Linux
+
+on:
+  push:
+    branches: [linux, main, next]
+    paths: ["windows/**", ".github/workflows/linux.yml"]
+  workflow_dispatch:
+
+jobs:
+  build:
+    # The oldest supported Ubuntu, because a binary runs on the glibc it was
+    # built against and anything newer, not older.
+    runs-on: ubuntu-22.04
+    defaults:
+      run:
+        working-directory: windows
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: windows
+      - name: Build tools and headers
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y pkg-config nasm libdbus-1-dev libasound2-dev libfontconfig1-dev libfreetype6-dev libxkbcommon-dev libxkbcommon-x11-0 xvfb imagemagick x11-apps
+      - name: Build
+        run: cargo build --release
+      - name: Test
+        run: cargo test --release
+      # No phone here either, but the real udev can at least read the rule
+      # Set up over USB installs, and would complain about any mistake in it.
+      - name: Check the USB rule
+        run: |
+          sudo cp assets/51-bridge-android.rules /etc/udev/rules.d/
+          sudo udevadm control --reload-rules
+          out=$(sudo udevadm test /sys/class/net/lo 2>&1 || true)
+          echo "$out" | grep -i "51-bridge" || true
+          ! echo "$out" | grep -iE "51-bridge.*(invalid|error|unknown|ignoring)"
+      - name: Bundle dumbpipe and adb
+        run: |
+          curl -fsSL https://github.com/n0-computer/dumbpipe/releases/download/v0.39.0/dumbpipe-v0.39.0-linux-x86_64.tar.gz | tar xz -C target/release ./dumbpipe
+          curl -fsSL -o pt.zip https://dl.google.com/android/repository/platform-tools-latest-linux.zip
+          unzip -q -j pt.zip platform-tools/adb -d target/release
+      # No Bluetooth or phone here, but this does prove the binary loads its
+      # libraries, opens a window, and keeps running.
+      - name: Start it
+        run: |
+          export HOME="$RUNNER_TEMP/home" && mkdir -p "$HOME"
+          export XDG_CONFIG_HOME="$HOME/.config"
+          Xvfb :99 -screen 0 1280x900x24 &
+          export DISPLAY=:99
+          sleep 2
+          dbus-run-session -- bash -c '
+            ./target/release/Bridge & pid=$!
+            sleep 12
+            import -window root "$RUNNER_TEMP/bridge-linux.png"
+            kill -0 $pid || { echo "Bridge died"; exit 1; }
+            ./target/release/Bridge; echo "second launch exited: $?"
+            test -f "$HOME/.local/share/applications/bridge.desktop"
+            kill $pid
+          '
+          cat "$HOME/.config/Bridge/Bridge.log"
+          ! grep -i panic "$HOME/.config/Bridge/Bridge.log"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: Bridge-linux-screenshot
+          path: ${{ runner.temp }}/bridge-linux.png
+      # Zipped here because artifacts lose the executable bit; the zip keeps it.
+      # The font is inside the binary; its licence has to travel with it.
+      - name: Package
+        run: |
+          version=$(grep -m1 '^version' Cargo.toml | cut -d'"' -f2)
+          zip -j "Bridge-$version-linux-x86_64.zip" target/release/Bridge target/release/dumbpipe target/release/adb ui/fonts/GoogleSansFlex-OFL.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Bridge-linux
+          path: windows/Bridge-*-linux-x86_64.zip

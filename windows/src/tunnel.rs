@@ -16,8 +16,21 @@ use std::time::Duration;
 
 pub const LOCAL_PORT: u16 = 7555;
 
+/// iroh's wording when dumbpipe loses its relay. dumbpipe keeps running and
+/// keeps the local port open when that happens, so the process looking alive
+/// says nothing: the app asks the phone something instead (see
+/// `App::watch_session`).
+const RELAY_TROUBLE: [&str; 5] = [
+    "Lost connection to relay server",
+    "Failed to connect to relay server",
+    "Failed to handshake with relay server",
+    "Failed to connect to the home relay",
+    "Ping timeout",
+];
+
 pub struct Tunnel {
     child: Child,
+    relay_trouble: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl Tunnel {
@@ -44,16 +57,27 @@ impl Tunnel {
         let mut child = command.spawn().with_context(|| format!("starting {}", exe.display()))?;
         tie_to_this_process(&child);
         crate::log!("tunnel", "dumbpipe started");
+        let relay_trouble = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         if let Some(stderr) = child.stderr.take() {
+            let flag = relay_trouble.clone();
             std::thread::spawn(move || {
                 for line in BufReader::new(stderr).lines().map_while(Result::ok) {
                     // dumbpipe prints this machine's own iroh key on start; keep it out of the log.
                     let line = if line.starts_with("using secret key") { "using secret key (redacted)".to_string() } else { line };
                     crate::log!("tunnel", "{line}");
+                    if RELAY_TROUBLE.iter().any(|t| line.contains(t)) {
+                        crate::log!("tunnel", "lost the relay server; checking whether the phone still answers");
+                        flag.store(true, std::sync::atomic::Ordering::SeqCst);
+                    }
                 }
             });
         }
-        Ok(Tunnel { child })
+        Ok(Tunnel { child, relay_trouble })
+    }
+
+    /// True once after dumbpipe reported losing its relay.
+    pub fn take_relay_trouble(&self) -> bool {
+        self.relay_trouble.swap(false, std::sync::atomic::Ordering::SeqCst)
     }
 
     pub fn is_running(&mut self) -> bool {

@@ -812,12 +812,20 @@ impl App {
     /// nothing for a long time, and dumbpipe keeps the local socket open after
     /// the far end vanishes, so the picture just froze (for up to the 10-minute
     /// read timeout). As on the Mac: ask the phone something small every 15 s
-    /// while mirroring, and end the session after two silences.
+    /// while mirroring or the files window holds the tunnel, and end it after
+    /// two silences. When dumbpipe says it lost its relay, ask sooner: 8 s
+    /// later, giving iroh a moment to find it again by itself.
     fn watch_session(&mut self) {
-        if !self.mirroring {
+        if !self.mirroring && !self.files_session {
             self.session_ping_misses = 0;
             self.session_ping_at = Instant::now();
             return;
+        }
+        if self.tunnel.as_ref().is_some_and(|t| t.take_relay_trouble()) {
+            let soon = Instant::now().checked_sub(Duration::from_secs(7)).unwrap_or_else(Instant::now);
+            if soon < self.session_ping_at {
+                self.session_ping_at = soon;
+            }
         }
         if self.session_ping_at.elapsed() < Duration::from_secs(15) {
             return;
@@ -1509,7 +1517,7 @@ impl App {
                 }
             }
             Event::SessionPing(ok) => {
-                if !self.mirroring {
+                if !self.mirroring && !self.files_session {
                     return;
                 }
                 if ok {

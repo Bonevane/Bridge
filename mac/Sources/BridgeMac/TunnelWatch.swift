@@ -81,6 +81,7 @@ enum TunnelWatch {
         guard TCPStream.portOpen(port) else { return false }   // nothing to clear
         for _ in 0..<2 {
             if Control.send("STATUS", port: port, timeout: 6) != nil { return true }
+            if PhoneFiles.transferMoving { return true }   // busy, not dead
         }
         let pids = BridgeController.reapStaleTunnel(port: port, olderThan: settlingTime)
         if !pids.isEmpty {

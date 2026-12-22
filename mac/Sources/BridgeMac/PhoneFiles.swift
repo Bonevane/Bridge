@@ -25,6 +25,13 @@ enum PhoneFiles {
         lock.lock(); defer { lock.unlock() }
         return Date().timeIntervalSince(lastTransferBytes) < 5
     }
+    /// Whether a transfer has moved data lately, stalls included. That proves
+    /// the phone is there, even when the transfer fills a slow link so well
+    /// that a "still there?" question can't get an answer in time.
+    static var transferMoving: Bool {
+        lock.lock(); defer { lock.unlock() }
+        return Date().timeIntervalSince(lastTransferBytes) < 20
+    }
 
     /// How far behind the mirrored video is (seconds) and when that was
     /// measured. Transfers pause while it's lagging, so the picture keeps
@@ -49,6 +56,10 @@ enum PhoneFiles {
 
     /// One transfer at a time, whichever window started it.
     static let queue = DispatchQueue(label: "bridge.transfers")
+
+    /// Small enough that even a slow link finishes one often, so "is it still
+    /// moving?" and the progress bar stay honest (1 MB took 50 s on a relay).
+    private static let chunkSize = 128 * 1024
 
     /// One folder; empty path = the top. Returns the phone's resolved path too.
     static func list(port: Int, path: String) throws -> (String, [Entry]) {
@@ -127,7 +138,7 @@ enum PhoneFiles {
         var last = Date.distantPast
         do {
             while done < total {
-                let chunk = try s.readExactly(Int(min(1 << 20, total - done)))
+                let chunk = try s.readExactly(Int(min(UInt64(chunkSize), total - done)))
                 out.write(Data(chunk))
                 done += UInt64(chunk.count)
                 noteTransfer()
@@ -162,7 +173,7 @@ enum PhoneFiles {
         var done: UInt64 = 0
         var last = Date.distantPast
         while true {
-            let data = input.readData(ofLength: 1 << 20)
+            let data = input.readData(ofLength: chunkSize)
             if data.isEmpty { break }
             try s.write([UInt8](data))
             done += UInt64(data.count)

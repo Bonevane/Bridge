@@ -816,7 +816,7 @@ final class BridgeController: ObservableObject {
             Task { @MainActor in
                 guard let self = self, self.isConnected else { return }
                 let reply = await self.background { Control.send("STATUS", port: port, timeout: 6) }
-                if reply == nil {
+                if reply == nil && !PhoneFiles.transferMoving {
                     self.missedPings += 1
                     if self.missedPings >= 2 {
                         self.appendLog("The phone stopped answering; ending the session.")

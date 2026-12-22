@@ -146,6 +146,24 @@ object Prefs {
     // MARK: notification filters
 
     /** Drop notifications Android itself showed silently (no sound, no peek). */
+    /**
+     * "Share codes with computers": sign-in codes from texts and email get a
+     * Copy button on the computers (including ones Android hides from
+     * notification listeners), and computers may ask for Authenticator's
+     * codes. Off by default; turning it on asks first (BridgeScreen).
+     */
+    fun shareCodes(ctx: Context): Boolean = prefs(ctx).getBoolean("shareCodes", false)
+    fun setShareCodes(ctx: Context, on: Boolean) = prefs(ctx).edit().putBoolean("shareCodes", on).apply()
+
+    /**
+     * Until when the main screen obeys START, NEARBY and AUTHORIZE: set by
+     * TicketProvider's "arm" call, which only the shell (a computer's Set Up
+     * Over USB) can make. The activity is exported, so without this any app
+     * could switch Bridge on or have it sign a challenge with its ADB key.
+     */
+    fun shellArmedUntil(ctx: Context): Long = prefs(ctx).getLong("shellArmedUntil", 0)
+    fun setShellArmedUntil(ctx: Context, t: Long) = prefs(ctx).edit().putLong("shellArmedUntil", t).commit()
+
     fun skipSilent(ctx: Context): Boolean = prefs(ctx).getBoolean("skipSilent", true)
     fun setSkipSilent(ctx: Context, on: Boolean) = prefs(ctx).edit().putBoolean("skipSilent", on).apply()
 

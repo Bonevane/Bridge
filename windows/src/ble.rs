@@ -669,7 +669,7 @@ fn receive(bytes: &[u8], link: &Arc<Mutex<Link>>, events: &Sender<Event>, secret
     if !l.verified {
         return; // nothing from an unverified phone counts
     }
-    let text = match l.crypto.as_ref() {
+    let text = match l.crypto.as_mut() {
         Some(c) => match c.open(&raw) {
             Some(p) => String::from_utf8_lossy(&p).into_owned(),
             None => {

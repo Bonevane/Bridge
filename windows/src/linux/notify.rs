@@ -4,7 +4,8 @@
 //!
 //! Replying needs KDE's "inline-reply" extension, so the Reply box only
 //! appears on desktops that offer it (asked with GetCapabilities). GNOME
-//! doesn't; there you reply on the phone.
+//! doesn't; there you reply on the phone. The Copy code button is an ordinary
+//! action, which GNOME shows too.
 
 use std::collections::HashMap;
 use std::sync::mpsc::Sender;
@@ -19,8 +20,15 @@ const PATH: &str = "/org/freedesktop/Notifications";
 /// "Closed" reason from the spec: the user dismissed it.
 const DISMISSED_BY_USER: u32 = 2;
 
-/// Phone id → the desktop's id for the notification on screen.
-static SHOWN: Mutex<Option<HashMap<u32, u32>>> = Mutex::new(None);
+/// A phone notification on screen: the desktop's id for it, and the sign-in
+/// code its Copy code button copies (empty if there's none).
+struct Shown {
+    server_id: u32,
+    code: String,
+}
+
+/// By phone id.
+static SHOWN: Mutex<Option<HashMap<u32, Shown>>> = Mutex::new(None);
 /// Where replies and dismissals go; set by the first phone notification.
 static EVENTS: Mutex<Option<Sender<Event>>> = Mutex::new(None);
 
@@ -44,7 +52,7 @@ fn bus() -> Option<&'static Bus> {
     .as_ref()
 }
 
-/// Two threads, one per signal, that live as long as Bridge.
+/// Three threads, one per signal, that live as long as Bridge.
 fn listen(proxy: &Proxy<'static>) -> zbus::Result<()> {
     let closed = proxy.receive_signal("NotificationClosed")?;
     std::thread::spawn(move || {
@@ -67,6 +75,19 @@ fn listen(proxy: &Proxy<'static>) -> zbus::Result<()> {
             }
         }
     });
+    let invoked = proxy.receive_signal("ActionInvoked")?;
+    std::thread::spawn(move || {
+        for message in invoked {
+            // Every app's clicks arrive here, so the id has to be one of ours.
+            let Ok((server_id, action)) = message.body().deserialize::<(u32, String)>() else { continue };
+            if action != "copy" {
+                continue;
+            }
+            if let Some(code) = code_of(server_id) {
+                send(Event::ToastCopy(code));
+            }
+        }
+    });
     Ok(())
 }
 
@@ -77,7 +98,12 @@ fn send(event: Event) {
 }
 
 fn phone_id(server_id: u32) -> Option<u32> {
-    SHOWN.lock().unwrap().as_ref()?.iter().find(|(_, s)| **s == server_id).map(|(id, _)| *id)
+    SHOWN.lock().unwrap().as_ref()?.iter().find(|(_, s)| s.server_id == server_id).map(|(id, _)| *id)
+}
+
+fn code_of(server_id: u32) -> Option<String> {
+    let shown = SHOWN.lock().unwrap();
+    shown.as_ref()?.values().find(|s| s.server_id == server_id).map(|s| s.code.clone()).filter(|c| !c.is_empty())
 }
 
 /// Takes it off the list, so only the first to notice reports it.
@@ -101,16 +127,18 @@ fn escape(s: &str) -> String {
     s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;")
 }
 
-fn deliver(app: &str, summary: &str, body: &str, icon: &str, replaces: u32, reply: bool) -> Option<u32> {
+fn deliver(app: &str, summary: &str, body: &str, icon: &str, replaces: u32, reply: bool, copy: bool) -> Option<u32> {
     let bus = bus()?;
     let mut hints: HashMap<&str, Value> = HashMap::new();
     hints.insert("desktop-entry", Value::from("bridge"));
-    let actions: &[&str] = if reply && bus.inline_reply {
+    let mut actions: Vec<&str> = Vec::new();
+    if reply && bus.inline_reply {
         hints.insert("x-kde-reply-placeholder-text", Value::from("Reply"));
-        &["inline-reply", "Reply"]
-    } else {
-        &[]
-    };
+        actions.extend(["inline-reply", "Reply"]);
+    }
+    if copy {
+        actions.extend(["copy", "Copy code"]);
+    }
     let timeout = -1i32; // the desktop's own default
     let sent = bus.proxy.call("Notify", &(app, replaces, icon, summary, escape(body), actions, hints, timeout));
     sent.map_err(|e| crate::log!("notify", "notification failed: {e}")).ok()
@@ -118,7 +146,7 @@ fn deliver(app: &str, summary: &str, body: &str, icon: &str, replaces: u32, repl
 
 /// A plain notification from Bridge itself (file done, pairing…).
 pub fn show(app: &str, title: &str, body: &str) {
-    deliver(app, title, body, "bridge", 0, false);
+    deliver(app, title, body, "bridge", 0, false, false);
 }
 
 /// One phone notification. With `id`, the same id replaces it (a chat's next
@@ -131,14 +159,14 @@ pub fn show_phone(n: &crate::protocol::PhoneNotification, events: Sender<Event>)
         .map(|p| p.to_string_lossy().into_owned())
         .unwrap_or_else(|| "bridge".into());
     let summary = if n.title.is_empty() { &n.app } else { &n.title };
-    let replaces = SHOWN.lock().unwrap().as_ref().and_then(|m| m.get(&n.id).copied()).unwrap_or(0);
-    let Some(server_id) = deliver(&n.app, summary, &n.body, &icon, replaces, n.replyable && n.id != 0) else { return };
+    let replaces = SHOWN.lock().unwrap().as_ref().and_then(|m| m.get(&n.id)).map(|s| s.server_id).unwrap_or(0);
+    let Some(server_id) = deliver(&n.app, summary, &n.body, &icon, replaces, n.replyable && n.id != 0, !n.code.is_empty() && n.id != 0) else { return };
     if n.id == 0 {
         return;
     }
     let mut shown = SHOWN.lock().unwrap();
     let map = shown.get_or_insert_with(HashMap::new);
-    map.insert(n.id, server_id);
+    map.insert(n.id, Shown { server_id, code: n.code.clone() });
     if map.len() > 100 {
         // Oldest ids first: they're long gone from the screen.
         let mut ids: Vec<u32> = map.keys().copied().collect();
@@ -151,8 +179,8 @@ pub fn show_phone(n: &crate::protocol::PhoneNotification, events: Sender<Event>)
 
 /// The phone says it's gone: take it down here too.
 pub fn remove(id: u32) {
-    let server_id = SHOWN.lock().unwrap().as_mut().and_then(|m| m.remove(&id));
-    if let (Some(server_id), Some(bus)) = (server_id, bus()) {
+    let shown = SHOWN.lock().unwrap().as_mut().and_then(|m| m.remove(&id));
+    if let (Some(Shown { server_id, .. }), Some(bus)) = (shown, bus()) {
         let _: zbus::Result<()> = bus.proxy.call("CloseNotification", &(server_id,));
     }
 }

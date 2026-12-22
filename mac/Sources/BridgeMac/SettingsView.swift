@@ -107,7 +107,7 @@ struct SettingsView: View {
                         Link("Bonevane", destination: URL(string: "https://github.com/Bonevane")!)
                             .font(.caption)
                         Text("·").font(.caption).foregroundStyle(.secondary)
-                        Link("bonevane.vercel.app", destination: URL(string: "https://bonevane.vercel.app")!)
+                        Link("bonevane.dev", destination: URL(string: "https://bonevane.dev")!)
                             .font(.caption)
                     }
                 }

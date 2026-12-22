@@ -2,6 +2,7 @@ package com.bonevane.bridge.ui
 
 import android.os.Build
 import androidx.compose.foundation.isSystemInDarkTheme
+import androidx.compose.material3.ExperimentalMaterial3ExpressiveApi
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Typography
 import androidx.compose.material3.darkColorScheme
@@ -11,8 +12,13 @@ import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.ExperimentalTextApi
 import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.font.Font
+import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.font.FontVariation
 import androidx.compose.ui.text.font.FontWeight
+import com.bonevane.bridge.R
 import androidx.compose.ui.unit.sp
 
 /**
@@ -33,19 +39,64 @@ private val FallbackDark = darkColorScheme(
 )
 
 /**
+ * Google Sans Flex, bundled (res/font, SIL Open Font License; the licence ships
+ * in assets/licenses): the typeface Material 3 Expressive is designed around.
+ * Without it the app got the phone's default, Roboto on a Pixel.
+ *
+ * It's one *variable* font file. Compose needs one entry per weight it should
+ * pick, each pinning the file's weight axis to that weight, or every weight
+ * would render as the font's default (Regular).
+ */
+@OptIn(ExperimentalTextApi::class)
+private val GoogleSansFlex = FontFamily(
+    listOf(FontWeight.Normal, FontWeight.Medium, FontWeight.SemiBold, FontWeight.Bold).map { weight ->
+        Font(
+            R.font.google_sans_flex,
+            weight = weight,
+            variationSettings = FontVariation.Settings(FontVariation.weight(weight.weight)),
+        )
+    }
+)
+
+/**
  * "Expressive" typography: the headline sizes are pushed up and the weights made
  * heavier than the defaults, which is what gives Material 3 Expressive its
- * confident, large-type feel.
+ * confident, large-type feel. Every style is in Google Sans Flex.
  */
+@OptIn(ExperimentalMaterial3ExpressiveApi::class)
 private val ExpressiveType = Typography().run {
     copy(
-        displaySmall = displaySmall.copy(fontWeight = FontWeight.Bold),
-        headlineLarge = headlineLarge.copy(fontWeight = FontWeight.Bold),
-        headlineMedium = headlineMedium.copy(fontWeight = FontWeight.SemiBold),
-        headlineSmall = headlineSmall.copy(fontWeight = FontWeight.SemiBold),
-        titleLarge = titleLarge.copy(fontWeight = FontWeight.Bold),
-        titleMedium = titleMedium.copy(fontWeight = FontWeight.SemiBold),
-        labelLarge = TextStyle(fontWeight = FontWeight.SemiBold, fontSize = 15.sp),
+        displayLarge = displayLarge.copy(fontFamily = GoogleSansFlex),
+        displayMedium = displayMedium.copy(fontFamily = GoogleSansFlex),
+        displaySmall = displaySmall.copy(fontFamily = GoogleSansFlex, fontWeight = FontWeight.Bold),
+        headlineLarge = headlineLarge.copy(fontFamily = GoogleSansFlex, fontWeight = FontWeight.Bold),
+        headlineMedium = headlineMedium.copy(fontFamily = GoogleSansFlex, fontWeight = FontWeight.SemiBold),
+        headlineSmall = headlineSmall.copy(fontFamily = GoogleSansFlex, fontWeight = FontWeight.SemiBold),
+        titleLarge = titleLarge.copy(fontFamily = GoogleSansFlex, fontWeight = FontWeight.Bold),
+        titleMedium = titleMedium.copy(fontFamily = GoogleSansFlex, fontWeight = FontWeight.SemiBold),
+        titleSmall = titleSmall.copy(fontFamily = GoogleSansFlex),
+        bodyLarge = bodyLarge.copy(fontFamily = GoogleSansFlex),
+        bodyMedium = bodyMedium.copy(fontFamily = GoogleSansFlex),
+        bodySmall = bodySmall.copy(fontFamily = GoogleSansFlex),
+        labelLarge = TextStyle(fontFamily = GoogleSansFlex, fontWeight = FontWeight.SemiBold, fontSize = 15.sp),
+        labelMedium = labelMedium.copy(fontFamily = GoogleSansFlex),
+        labelSmall = labelSmall.copy(fontFamily = GoogleSansFlex),
+        // Expressive's heavier variants (the problem and update cards use them).
+        displayLargeEmphasized = displayLargeEmphasized.copy(fontFamily = GoogleSansFlex),
+        displayMediumEmphasized = displayMediumEmphasized.copy(fontFamily = GoogleSansFlex),
+        displaySmallEmphasized = displaySmallEmphasized.copy(fontFamily = GoogleSansFlex),
+        headlineLargeEmphasized = headlineLargeEmphasized.copy(fontFamily = GoogleSansFlex),
+        headlineMediumEmphasized = headlineMediumEmphasized.copy(fontFamily = GoogleSansFlex),
+        headlineSmallEmphasized = headlineSmallEmphasized.copy(fontFamily = GoogleSansFlex),
+        titleLargeEmphasized = titleLargeEmphasized.copy(fontFamily = GoogleSansFlex),
+        titleMediumEmphasized = titleMediumEmphasized.copy(fontFamily = GoogleSansFlex),
+        titleSmallEmphasized = titleSmallEmphasized.copy(fontFamily = GoogleSansFlex),
+        bodyLargeEmphasized = bodyLargeEmphasized.copy(fontFamily = GoogleSansFlex),
+        bodyMediumEmphasized = bodyMediumEmphasized.copy(fontFamily = GoogleSansFlex),
+        bodySmallEmphasized = bodySmallEmphasized.copy(fontFamily = GoogleSansFlex),
+        labelLargeEmphasized = labelLargeEmphasized.copy(fontFamily = GoogleSansFlex),
+        labelMediumEmphasized = labelMediumEmphasized.copy(fontFamily = GoogleSansFlex),
+        labelSmallEmphasized = labelSmallEmphasized.copy(fontFamily = GoogleSansFlex),
     )
 }
 

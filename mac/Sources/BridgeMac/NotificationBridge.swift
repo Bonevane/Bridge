@@ -90,16 +90,18 @@ final class NotificationBridge {
             if line.isEmpty { continue }                            // keepalive
             let parts = line.components(separatedBy: "\t")
             guard parts.count >= 3 else { continue }
-            show(app: parts[0], title: parts[1], body: parts[2], package: parts.count > 3 ? parts[3] : "")
+            let code = parts.count > 6 ? parts[6] : ""
+            if !code.isEmpty {
+                let from = parts.count > 7 ? parts[7] : ""
+                DispatchQueue.main.async { PhoneCodes.shared.addRecent(code: code, from: from, app: parts[0]) }
+            }
+            Self.post(app: parts[0], title: parts[1], body: parts[2], package: parts.count > 3 ? parts[3] : "", code: code)
         }
         s.closeStream()
         stream = nil
         return true
     }
 
-    private func show(app: String, title: String, body: String, package: String) {
-        Self.post(app: app, title: title, body: body, package: package)
-    }
 
     /// Where the phone's app icons are cached, one PNG per package.
     static var iconDirectory: URL {
@@ -130,7 +132,7 @@ final class NotificationBridge {
     /// chat's next message) instead of stacking, lets the phone take it down
     /// when it's cleared there, and is what Reply and dismiss refer to.
     static func post(app: String, title: String, body: String, package: String = "",
-                     id: Int = 0, replyable: Bool = false) {
+                     id: Int = 0, replyable: Bool = false, code: String = "") {
         let content = UNMutableNotificationContent()
         // The app name is the most useful thing to lead with; the phone's own
         // title goes in the subtitle so both are visible.
@@ -141,6 +143,11 @@ final class NotificationBridge {
         if id > 0 {
             content.userInfo = ["phoneId": id]
             content.categoryIdentifier = replyable ? Category.reply : Category.plain
+        }
+        // A sign-in code gets a Copy Code button (next to Reply if it has one).
+        if !code.isEmpty {
+            content.userInfo["code"] = code
+            content.categoryIdentifier = replyable ? Category.codeReply : Category.code
         }
         if hasIcon(for: package) {
             // UNNotificationAttachment takes the file over (it moves it), so
@@ -164,6 +171,8 @@ final class NotificationBridge {
     enum Category {
         static let reply = "phone.reply"
         static let plain = "phone.plain"
+        static let code = "phone.code"
+        static let codeReply = "phone.code.reply"
     }
 
     /// The Reply box, and "tell us when it's dismissed" (customDismissAction),
@@ -171,7 +180,12 @@ final class NotificationBridge {
     static func registerCategories() {
         let reply = UNTextInputNotificationAction(identifier: "reply", title: "Reply", options: [],
                                                   textInputButtonTitle: "Send", textInputPlaceholder: "Reply")
+        let copy = UNNotificationAction(identifier: "copyCode", title: "Copy Code", options: [])
         UNUserNotificationCenter.current().setNotificationCategories([
+            UNNotificationCategory(identifier: Category.code, actions: [copy], intentIdentifiers: [],
+                                   options: [.customDismissAction]),
+            UNNotificationCategory(identifier: Category.codeReply, actions: [copy, reply], intentIdentifiers: [],
+                                   options: [.customDismissAction]),
             UNNotificationCategory(identifier: Category.reply, actions: [reply], intentIdentifiers: [],
                                    options: [.customDismissAction]),
             UNNotificationCategory(identifier: Category.plain, actions: [], intentIdentifiers: [],
@@ -193,6 +207,11 @@ final class PhoneNotificationDelegate: NSObject, UNUserNotificationCenterDelegat
     func userNotificationCenter(_ center: UNUserNotificationCenter, didReceive response: UNNotificationResponse,
                                 withCompletionHandler completionHandler: @escaping () -> Void) {
         defer { completionHandler() }
+        if response.actionIdentifier == "copyCode",
+           let code = response.notification.request.content.userInfo["code"] as? String {
+            Task { @MainActor in PhoneCodes.shared.copy(code) }
+            return
+        }
         guard let id = response.notification.request.content.userInfo["phoneId"] as? Int else { return }
         if let typed = response as? UNTextInputNotificationResponse {
             let text = typed.userText

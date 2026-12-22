@@ -52,9 +52,20 @@ enum PhoneFiles {
 
     /// One folder; empty path = the top. Returns the phone's resolved path too.
     static func list(port: Int, path: String) throws -> (String, [Entry]) {
-        let s = try TCPStream(port: port, timeout: 20)
+        try entries(port: port, command: "LIST \(path)\n", timeout: 20)
+    }
+
+    /// Everything under `dir` (all of shared storage when empty) whose name
+    /// contains every word. Names come back as paths below `dir`.
+    static func find(port: Int, dir: String, words: String) throws -> (String, [Entry]) {
+        let clean = words.replacingOccurrences(of: "\t", with: " ").replacingOccurrences(of: "\n", with: " ")
+        return try entries(port: port, command: "FIND \(dir)\t\(clean)\n", timeout: 30)
+    }
+
+    private static func entries(port: Int, command: String, timeout: TimeInterval) throws -> (String, [Entry]) {
+        let s = try TCPStream(port: port, timeout: timeout)
         defer { s.closeStream() }
-        try s.write("LIST \(path)\n")
+        try s.write(command)
         let head = try s.readLine()
         guard head.hasPrefix("OK ") else { throw TCPStream.StreamError.failed("phone: \(head)") }
         // The rest is text up to a blank line; read it in chunks (readLine
@@ -178,11 +189,101 @@ final class PhoneFilesModel: ObservableObject {
     @Published var loading = false
     /// Transfer progress 0…1, nil when nothing is moving.
     @Published var progress: Double?
-    /// The search box: narrows the open folder by name.
-    @Published var filter = ""
+    /// The search box: narrows the open folder by name, or searches the whole phone.
+    @Published var filter = "" {
+        didSet { if filter.isEmpty { results = nil } }
+    }
+
+    enum Scope: String { case folder, phone }
+    @Published var scope: Scope = .folder {
+        didSet { results = nil; if scope == .phone { search() } }
+    }
+    /// Whole-phone search results, nil when not searching the whole phone.
+    @Published var results: [PhoneFiles.Entry]?
+    /// Where the results' paths start from.
+    private var resultsRoot = PhoneFiles.storageRoot
+    @Published var searching = false
+
+    enum SortKey: String, CaseIterable, Identifiable {
+        case name, date, size, kind
+        var id: String { rawValue }
+        var title: String {
+            switch self { case .name: "Name"; case .date: "Date Modified"; case .size: "Size"; case .kind: "Kind" }
+        }
+    }
+    @Published var sortKey = SortKey(rawValue: UserDefaults.standard.string(forKey: "filesSortKey") ?? "") ?? .name {
+        didSet { UserDefaults.standard.set(sortKey.rawValue, forKey: "filesSortKey") }
+    }
+    @Published var ascending = UserDefaults.standard.object(forKey: "filesSortAscending") as? Bool ?? true {
+        didSet { UserDefaults.standard.set(ascending, forKey: "filesSortAscending") }
+    }
+    @Published var foldersFirst = UserDefaults.standard.object(forKey: "filesFoldersFirst") as? Bool ?? true {
+        didSet { UserDefaults.standard.set(foldersFirst, forKey: "filesFoldersFirst") }
+    }
+
+    /// "A to Z", "Newest First"…: what the direction button does right now.
+    var directionTitle: String {
+        switch sortKey {
+        case .name, .kind: ascending ? "A to Z" : "Z to A"
+        case .date: ascending ? "Oldest First" : "Newest First"
+        case .size: ascending ? "Smallest First" : "Largest First"
+        }
+    }
 
     var shownEntries: [PhoneFiles.Entry] {
-        filter.isEmpty ? entries : entries.filter { $0.name.localizedCaseInsensitiveContains(filter) }
+        let base: [PhoneFiles.Entry]
+        if let results = results { base = results }
+        else if filter.isEmpty { base = entries }
+        else { base = entries.filter { $0.name.localizedCaseInsensitiveContains(filter) } }
+        return base.sorted(by: order)
+    }
+
+    private func order(_ a: PhoneFiles.Entry, _ b: PhoneFiles.Entry) -> Bool {
+        if foldersFirst, a.isDir != b.isDir { return a.isDir }
+        let an = (a.name as NSString).lastPathComponent, bn = (b.name as NSString).lastPathComponent
+        let result: ComparisonResult
+        switch sortKey {
+        case .name: result = an.localizedStandardCompare(bn)
+        case .date: result = a.modified == b.modified ? .orderedSame : (a.modified < b.modified ? .orderedAscending : .orderedDescending)
+        case .size: result = a.size == b.size ? .orderedSame : (a.size < b.size ? .orderedAscending : .orderedDescending)
+        case .kind:
+            let ak = (an as NSString).pathExtension.lowercased(), bk = (bn as NSString).pathExtension.lowercased()
+            result = ak == bk ? an.localizedStandardCompare(bn) : ak.localizedStandardCompare(bk)
+        }
+        if result == .orderedSame { return an.localizedStandardCompare(bn) == .orderedAscending }
+        return ascending ? result == .orderedAscending : result == .orderedDescending
+    }
+
+    /// Searches the whole phone for the words in the search box (on Return, or when switching scope).
+    func search() {
+        let words = filter.trimmingCharacters(in: .whitespaces)
+        guard scope == .phone, !words.isEmpty else { results = nil; return }
+        searching = true
+        status = "Searching the phone…"
+        let port = self.port
+        DispatchQueue.global().async {
+            let result = Result { try PhoneFiles.find(port: port, dir: "", words: words) }
+            DispatchQueue.main.async {
+                self.searching = false
+                guard self.scope == .phone, self.filter.trimmingCharacters(in: .whitespaces) == words else { return }
+                switch result {
+                case .success(let (root, found)):
+                    self.resultsRoot = root
+                    self.results = found
+                    self.status = found.isEmpty ? "Nothing on the phone matches" :
+                        "\(found.count)\(found.count >= 500 ? "+" : "") found on the phone"
+                case .failure(let error):
+                    self.status = "Couldn't search: \(error.localizedDescription)"
+                }
+            }
+        }
+    }
+
+    /// For a search result: the folder it's in, "DCIM › Camera".
+    func location(of entry: PhoneFiles.Entry) -> String? {
+        guard results != nil else { return nil }
+        let dir = (entry.name as NSString).deletingLastPathComponent
+        return dir.isEmpty ? "Phone storage" : dir.replacingOccurrences(of: "/", with: " › ")
     }
 
     /// The path as steps, "Phone storage", "DCIM", "Camera", each with its folder.
@@ -221,6 +322,7 @@ final class PhoneFilesModel: ObservableObject {
                 case .success(let (resolved, entries)):
                     self.path = resolved
                     self.filter = ""
+                    self.scope = .folder
                     self.entries = entries.sorted { ($0.isDir ? 0 : 1, $0.name.lowercased()) < ($1.isDir ? 0 : 1, $1.name.lowercased()) }
                     self.status = entries.isEmpty ? "Empty folder" : "\(entries.count) items"
                 case .failure(let error):
@@ -238,7 +340,8 @@ final class PhoneFilesModel: ObservableObject {
     }
 
     func open(_ entry: PhoneFiles.Entry) {
-        let full = path + "/" + entry.name
+        // A search result's name is its path below where the search started.
+        let full = (results != nil ? resultsRoot : path) + "/" + entry.name
         if entry.isDir { list(full); return }
         status = "Downloading \(entry.name)…"
         let port = self.port
@@ -314,8 +417,34 @@ struct PhoneFilesView: View {
                 Button { model.refresh() } label: { Image(systemName: "arrow.clockwise") }
                     .disabled(model.loading)
             }
-            TextField("Search this folder", text: $model.filter)
-                .textFieldStyle(.roundedBorder)
+            HStack(spacing: 8) {
+                TextField(model.scope == .phone ? "Search the whole phone" : "Search this folder", text: $model.filter)
+                    .textFieldStyle(.roundedBorder)
+                    .onSubmit { model.search() }
+                Picker("", selection: $model.scope) {
+                    Text("This Folder").tag(PhoneFilesModel.Scope.folder)
+                    Text("Whole Phone").tag(PhoneFilesModel.Scope.phone)
+                }
+                .pickerStyle(.segmented)
+                .labelsHidden()
+                .fixedSize()
+                .help("Whole Phone searches all of the phone's storage when you press Return")
+            }
+            HStack(spacing: 8) {
+                Picker("Sort by", selection: $model.sortKey) {
+                    ForEach(PhoneFilesModel.SortKey.allCases) { Text($0.title).tag($0) }
+                }
+                .fixedSize()
+                Button {
+                    model.ascending.toggle()
+                } label: {
+                    Label(model.directionTitle, systemImage: model.ascending ? "arrow.up" : "arrow.down")
+                }
+                Toggle("Folders First", isOn: $model.foldersFirst)
+                Spacer()
+                if model.searching { ProgressView().controlSize(.small) }
+            }
+            .controlSize(.small)
             List(model.shownEntries) { entry in
                 Button { model.open(entry) } label: {
                     HStack(spacing: 10) {
@@ -323,7 +452,7 @@ struct PhoneFilesView: View {
                             .foregroundStyle(entry.isDir ? Color.accentColor : .secondary)
                             .frame(width: 18)
                         VStack(alignment: .leading, spacing: 1) {
-                            Text(entry.name).lineLimit(1)
+                            Text((entry.name as NSString).lastPathComponent).lineLimit(1)
                             Text(detail(entry)).font(.caption).foregroundStyle(.secondary)
                         }
                         Spacer()
@@ -348,7 +477,8 @@ struct PhoneFilesView: View {
 
     private func detail(_ e: PhoneFiles.Entry) -> String {
         let date = e.modified.formatted(date: .abbreviated, time: .shortened)
-        return e.isDir ? date : "\(PhoneFiles.humanSize(e.size)) · \(date)"
+        let base = e.isDir ? date : "\(PhoneFiles.humanSize(e.size)) · \(date)"
+        return model.location(of: e).map { "\(base) · in \($0)" } ?? base
     }
 }
 

@@ -307,7 +307,7 @@ async fn run_link(
                 if !verified {
                     continue; // nothing from an unverified phone counts
                 }
-                let text = match crypto.as_ref() {
+                let text = match crypto.as_mut() {
                     Some(c) => match c.open(&raw) {
                         Some(p) => String::from_utf8_lossy(&p).into_owned(),
                         None => {

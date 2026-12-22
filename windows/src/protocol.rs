@@ -26,6 +26,9 @@ pub enum Kind {
     Media = 9,
     /// Album art: "<key>\t<base64 JPEG>".
     Art = 10,
+    /// Authenticator codes, answering "codes": "ok <phone ms>" then
+    /// "account\tcode" lines, or "err <why>" (Codes.kt).
+    Codes = 11,
 }
 
 impl Kind {
@@ -41,6 +44,7 @@ impl Kind {
             8 => Kind::Removed,
             9 => Kind::Media,
             10 => Kind::Art,
+            11 => Kind::Codes,
             _ => return None,
         })
     }
@@ -168,6 +172,11 @@ impl Handshake {
 pub struct SessionCrypto {
     cipher: aes_gcm::Aes256Gcm,
     send_counter: u64,
+    /// Replay guard: the highest counter received, and which of the 64 below
+    /// it have been seen. A repeat is dropped; a message that arrives a little
+    /// out of order (sent from two threads at once) still gets through.
+    recv_highest: Option<u64>,
+    recv_seen: u64,
 }
 
 impl SessionCrypto {
@@ -177,7 +186,7 @@ impl SessionCrypto {
         Mac::update(&mut mac, phone_nonce.as_bytes());
         Mac::update(&mut mac, our_nonce.as_bytes());
         let key: [u8; 32] = mac.finalize().into_bytes().into();
-        SessionCrypto { cipher: <aes_gcm::Aes256Gcm as KeyInit>::new(&key.into()), send_counter: 0 }
+        SessionCrypto { cipher: <aes_gcm::Aes256Gcm as KeyInit>::new(&key.into()), send_counter: 0, recv_highest: None, recv_seen: 0 }
     }
 
     pub fn seal(&mut self, plain: &[u8]) -> Vec<u8> {
@@ -192,12 +201,33 @@ impl SessionCrypto {
         out
     }
 
-    pub fn open(&self, sealed: &[u8]) -> Option<Vec<u8>> {
+    pub fn open(&mut self, sealed: &[u8]) -> Option<Vec<u8>> {
         use aes_gcm::aead::Aead;
         if sealed.len() < 12 + 16 || sealed[0] != 1 {
             return None;
         }
-        self.cipher.decrypt(aes_gcm::Nonce::from_slice(&sealed[..12]), &sealed[12..]).ok()
+        let counter = u64::from_be_bytes(sealed[4..12].try_into().ok()?);
+        let plain = self.cipher.decrypt(aes_gcm::Nonce::from_slice(&sealed[..12]), &sealed[12..]).ok()?;
+        // Only once it's proven genuine does it move the window.
+        match self.recv_highest {
+            None => {
+                self.recv_highest = Some(counter);
+                self.recv_seen = 1;
+            }
+            Some(high) if counter > high => {
+                let shift = counter - high;
+                self.recv_seen = if shift >= 64 { 1 } else { (self.recv_seen << shift) | 1 };
+                self.recv_highest = Some(counter);
+            }
+            Some(high) => {
+                let back = high - counter;
+                if back >= 64 || self.recv_seen & (1 << back) != 0 {
+                    return None; // a replay, or too old to tell
+                }
+                self.recv_seen |= 1 << back;
+            }
+        }
+        Some(plain)
     }
 }
 
@@ -221,18 +251,24 @@ pub struct PhoneNotification {
     pub id: u32,
     pub replyable: bool,
     pub clearable: bool,
+    /// A sign-in code in it (only with the phone's "Share codes" on), and who it's for.
+    pub code: String,
+    pub code_from: String,
 }
 
-/// app, title, body, package, id, flags ("r" reply, "c" clearable), tab-separated.
+/// app, title, body, package, id, flags ("r" reply, "c" clearable), then
+/// optionally code and who it's from, tab-separated.
 pub fn parse_notification(line: &str) -> Option<PhoneNotification> {
-    let mut parts = line.splitn(6, '\t');
+    let mut parts = line.splitn(8, '\t');
     let app = parts.next()?.to_string();
     let title = parts.next().unwrap_or("").to_string();
     let body = parts.next().unwrap_or("").to_string();
     let package = parts.next().unwrap_or("").to_string();
     let id = parts.next().and_then(|v| v.parse().ok()).unwrap_or(0);
     let flags = parts.next().unwrap_or("c");
-    Some(PhoneNotification { app, title, body, package, id, replyable: flags.contains('r'), clearable: flags.contains('c') })
+    let code = parts.next().unwrap_or("").trim().to_string();
+    let code_from = parts.next().unwrap_or("").trim().to_string();
+    Some(PhoneNotification { app, title, body, package, id, replyable: flags.contains('r'), clearable: flags.contains('c'), code, code_from })
 }
 
 /// Now Playing from the phone (see MediaRelay.kt). Fields with tabs are split,
@@ -256,6 +292,8 @@ mod tests {
         assert_eq!(n.package, "com.whatsapp");
         let old = parse_notification("App\tT\tB\tpkg").unwrap();
         assert_eq!((old.id, old.replyable), (0, false));
+        let otp = parse_notification("Messages\tHBL\tYour code is 482913\tcom.google.android.apps.messaging\t3\tc\t482913\tHBL").unwrap();
+        assert_eq!((otp.code.as_str(), otp.code_from.as_str(), otp.replyable), ("482913", "HBL", false));
     }
 
     #[test]
@@ -263,6 +301,29 @@ mod tests {
         let m = parse_media("state=playing\ttitle=Bohemian Rhapsody\tartist=Queen\tpos=1000");
         assert_eq!(m["title"], "Bohemian Rhapsody");
         assert_eq!(m["state"], "playing");
+    }
+
+    #[test]
+    fn replays_are_dropped_but_reordering_is_fine() {
+        let (secret, a, b) = ("s3cret", "phone", "pc");
+        // Build phone-side messages (direction byte 1) with the PC's key.
+        let seal_as_phone = |counter: u64, text: &str| {
+            use aes_gcm::aead::Aead;
+            let c = SessionCrypto::new(secret, a, b);
+            let mut nonce = [0u8; 12];
+            nonce[0] = 1;
+            nonce[4..].copy_from_slice(&counter.to_be_bytes());
+            let mut out = nonce.to_vec();
+            out.extend(c.cipher.encrypt(aes_gcm::Nonce::from_slice(&nonce), text.as_bytes()).unwrap());
+            out
+        };
+        let mut pc = SessionCrypto::new(secret, a, b);
+        let (m0, m1, m2) = (seal_as_phone(0, "a"), seal_as_phone(1, "b"), seal_as_phone(2, "c"));
+        assert!(pc.open(&m0).is_some());
+        assert!(pc.open(&m2).is_some());
+        assert!(pc.open(&m1).is_some(), "late but new");
+        assert!(pc.open(&m1).is_none(), "replay");
+        assert!(pc.open(&m0).is_none(), "replay");
     }
 
     #[test]

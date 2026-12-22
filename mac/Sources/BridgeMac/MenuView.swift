@@ -9,6 +9,7 @@ import SwiftUI
 struct MenuView: View {
     @ObservedObject var bridge: BridgeController
     @ObservedObject var updater = MacUpdater.shared
+    @ObservedObject var codes = PhoneCodes.shared
     // `openSettings` needs macOS 14; the selector works everywhere Bridge runs.
 
     var body: some View {
@@ -18,6 +19,7 @@ struct MenuView: View {
                 connection
                 // Only what breaks something (or is about to); the rest is in Settings › Phone.
                 if bridge.bluetoothLinked, let problem = bridge.phoneProblems.first(where: { $0.worthNotifying }) { attention(problem) }
+                if let code = codes.latest { codeCard(code) }
                 primaryButton
                 if !bridge.media.isEmpty { NowPlayingCard(bridge: bridge) }
                 capabilities
@@ -196,6 +198,30 @@ struct MenuView: View {
         .innerCard(tint: tint)
     }
 
+    /// A sign-in code that just arrived on the phone, one click from the clipboard.
+    private func codeCard(_ c: RecentCode) -> some View {
+        HStack(spacing: 11) {
+            ZStack {
+                Circle().fill(Color.accentColor.opacity(0.18)).frame(width: 34, height: 34)
+                Image(systemName: c.app.localizedCaseInsensitiveContains("mail") ? "envelope.fill" : "message.fill")
+                    .font(.system(size: 14, weight: .medium))
+                    .foregroundStyle(Color.accentColor)
+            }
+            VStack(alignment: .leading, spacing: 1) {
+                Text("\(c.from) code").font(.system(size: 11)).foregroundStyle(.secondary).lineLimit(1)
+                Text(spacedCode(c.code)).font(.system(size: 18, weight: .semibold).monospacedDigit())
+            }
+            Spacer(minLength: 0)
+            Button(codes.justCopied == c.code ? "Copied" : "Copy") { codes.copy(c.code) }
+                .glassButton().controlSize(.small)
+        }
+        .padding(.horizontal, 11)
+        .padding(.vertical, 9)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .innerCard(tint: .accentColor)
+        .help("From \(c.app)")
+    }
+
     private func openSettings(tab: String) {
         bridge.settingsTab = tab
         NSApp.setActivationPolicy(.regular)
@@ -259,6 +285,13 @@ struct MenuView: View {
                     bridge.openPhoneFiles()
                 }
                 .disabled(bridge.isBusy)
+            }
+
+            if bridge.isPaired {
+                MenuRow("Codes…", systemImage: "lock.shield",
+                        help: "Sign-in codes from the phone's texts and email, and its Authenticator codes") {
+                    bridge.openCodes()
+                }
             }
 
             MenuRow("Set Up Over USB…", systemImage: "cable.connector",

@@ -68,10 +68,11 @@ jobs:
           name: Bridge-linux-screenshot
           path: ${{ runner.temp }}/bridge-linux.png
       # Zipped here because artifacts lose the executable bit; the zip keeps it.
+      # The font is inside the binary; its licence has to travel with it.
       - name: Package
         run: |
           version=$(grep -m1 '^version' Cargo.toml | cut -d'"' -f2)
-          zip -j "Bridge-$version-linux-x86_64.zip" target/release/Bridge target/release/dumbpipe target/release/adb
+          zip -j "Bridge-$version-linux-x86_64.zip" target/release/Bridge target/release/dumbpipe target/release/adb ui/fonts/GoogleSansFlex-OFL.txt
       - uses: actions/upload-artifact@v4
         with:
           name: Bridge-linux

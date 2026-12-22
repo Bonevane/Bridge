@@ -34,6 +34,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.ErrorOutline
 import androidx.compose.material.icons.rounded.Key
 import androidx.compose.material.icons.rounded.KeyOff
+import androidx.compose.material.icons.rounded.Password
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.SystemUpdate
 import androidx.compose.material.icons.rounded.Update
@@ -57,6 +58,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
 import com.bonevane.bridge.Health
+import androidx.compose.material.icons.rounded.PowerSettingsNew
 import com.bonevane.bridge.KeyKeeper
 import com.bonevane.bridge.Prefs
 import com.bonevane.bridge.Updater
@@ -133,6 +135,66 @@ fun ProblemsCard(tick: Int) {
         }
     }
 }
+
+/**
+ * A notice under the hero, built like [ProblemsCard] so they all look alike:
+ * an icon on a cookie shape, the title, a line of detail and one button, in
+ * the "soon" colour (something to act on, nothing broken). With [busy] the
+ * button keeps its place and shows a loading indicator and [busyLabel]
+ * while the action takes effect, so the card doesn't jump about.
+ */
+@OptIn(ExperimentalMaterial3ExpressiveApi::class)
+@Composable
+fun AttentionCard(
+    icon: androidx.compose.ui.graphics.vector.ImageVector,
+    title: String,
+    body: String,
+    action: String,
+    onAction: () -> Unit,
+    busy: Boolean = false,
+    busyLabel: String = "",
+) {
+    val scheme = MaterialTheme.colorScheme
+    Surface(
+        shape = RoundedCornerShape(28.dp),
+        color = scheme.tertiaryContainer,
+        contentColor = scheme.onTertiaryContainer,
+        modifier = Modifier.fillMaxWidth().animateContentSize(MaterialTheme.motionScheme.defaultSpatialSpec()),
+    ) {
+        Column(Modifier.padding(24.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(16.dp)) {
+                ShapeBadge(MaterialShapes.Cookie9Sided, icon, scheme.tertiary, scheme.onTertiary)
+                Text(title, style = MaterialTheme.typography.titleLargeEmphasized, modifier = Modifier.weight(1f))
+            }
+            Text(body, style = MaterialTheme.typography.bodyMedium)
+            Button(
+                onClick = { if (!busy) onAction() },
+                shapes = ButtonDefaults.shapes(),
+                colors = ButtonDefaults.buttonColors(containerColor = scheme.tertiary, contentColor = scheme.onTertiary),
+            ) {
+                if (busy) {
+                    LoadingIndicator(Modifier.size(20.dp), color = scheme.onTertiary)
+                    Spacer(Modifier.width(8.dp))
+                    Text(busyLabel)
+                } else {
+                    Text(action)
+                }
+            }
+        }
+    }
+}
+
+/** Bridge is Off, but its helper and USB debugging are still up in the background. */
+@Composable
+fun StillRunningCard(stopping: Boolean, onStop: () -> Unit) = AttentionCard(
+    icon = Icons.Rounded.PowerSettingsNew,
+    title = "Still running in the background",
+    body = "Bridge is off, but its helper and USB debugging are still on. Stop them to turn Bridge off completely.",
+    action = "Stop everything",
+    onAction = onStop,
+    busy = stopping,
+    busyLabel = "Stopping…",
+)
 
 /** An icon on one of Material 3 Expressive's shapes (cookie, burst…). */
 @Composable
@@ -438,6 +500,48 @@ private fun KeyForeverRow(tick: Int) {
                     ?: run { forever = true }
             }) { Text("Keep forever") }
         },
+        dismissButton = { TextButton(onClick = { confirm = false }) { Text("Cancel") } },
+    )
+}
+
+/**
+ * "Share codes with computers". Turning it on is the one confirmation: after
+ * that, codes reach your paired computers without asking each time.
+ */
+@Composable
+internal fun ShareCodesRow(tick: Int) {
+    val context = LocalContext.current
+    @Suppress("UNUSED_VARIABLE") val t = tick
+    var on by remember(tick) { mutableStateOf(com.bonevane.bridge.Prefs.shareCodes(context)) }
+    var confirm by remember { mutableStateOf(false) }
+    fun set(value: Boolean) {
+        on = value
+        com.bonevane.bridge.Prefs.setShareCodes(context, value)
+        if (!value) com.bonevane.bridge.Codes.forget()
+        Thread { com.bonevane.bridge.TunnelService.current?.ble?.sendStatus() }.start()
+    }
+    SwitchRow(
+        icon = Icons.Rounded.Password,
+        label = "Share codes with computers",
+        detail = if (on) "Sign-in codes from texts and email get a Copy button on your computers, and they can show your Authenticator codes."
+                 else "Codes from texts, email and Authenticator, ready to copy on your computers.",
+        checked = on,
+        onCheckedChange = { value -> if (value) confirm = true else set(false) },
+    )
+    if (confirm) AlertDialog(
+        onDismissRequest = { confirm = false },
+        icon = { Icon(Icons.Rounded.Password, null) },
+        title = { Text("Share codes?") },
+        text = {
+            Text(
+                "Your paired computers will be able to see sign-in codes from texts and email, including " +
+                    "ones Android hides from other apps, and read the codes in Google Authenticator, even " +
+                    "while this phone is locked.\n\n" +
+                    "Anyone using one of those computers could then sign in to your accounts with them. " +
+                    "Only turn this on if you trust every computer paired with this phone."
+            )
+        },
+        confirmButton = { TextButton(onClick = { confirm = false; set(true) }) { Text("Turn on") } },
         dismissButton = { TextButton(onClick = { confirm = false }) { Text("Cancel") } },
     )
 }

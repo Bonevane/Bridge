@@ -8,7 +8,7 @@
   <b>Your Android phone, on your Mac or PC, from anywhere</b>
 </p>
 <p align="center">
-  See and control your phone over any network, with shared clipboard and notifications.
+  See and control your phone over any network, with shared clipboard, notifications and sign-in codes.
 </p>
 
 <div align="center">
@@ -75,9 +75,11 @@ Bridge treats it as a **connectivity and privilege problem**, rather than a scre
 | **Bootstrap (~1 s)**      | Wireless debugging on a random port, only on Wi-Fi networks you approved, gated by adbd's key check.       |
 | **During a session**      | No ADB listener on any interface. adbd is USB-only; the daemon and proxy bind to loopback.                 |
 | **Over the internet**     | Only someone holding the ticket *and* the pairing secret. End-to-end encrypted QUIC; relays forward ciphertext. |
-| **On the phone itself**   | Other apps can reach the loopback ports, but every connection must open with the pairing secret or is refused. |
+| **On the phone itself**   | Other apps can reach the loopback ports, but every connection must open with the pairing secret or is refused. Bridge's app and its helper prove the secret to each other before either says anything, so another app can't pretend to be one of them. |
 | **Over Bluetooth**        | The link is verified with an HMAC challenge in both directions before anything is sent. The Mac uses a bonded, link-encrypted channel; Windows uses an unbonded one with AES-GCM on top, keyed from the pairing secret and both handshake nonces. |
 | **On the computer**       | Ticket and secret live in the Keychain on the Mac and under DPAPI on Windows. Another local process that finds the tunnel port has no secret and gets `ERR unauthorized`. |
+
+**Sign-in codes** are off until you turn on *Share codes with computers* on the phone, which asks once before it takes effect. With it off, nothing code-shaped leaves the phone. With it on, codes travel the same way as notifications, over the verified Bluetooth link or the encrypted tunnel, and a copied code is cleared from the computer's clipboard after a minute if it's still there.
 
 **The pairing secret** is 32 random bytes the phone generates once. The computer learns it over USB (Set Up Over USB) or as the second word of a copied ticket. "New identity" on the phone rotates it along with the ticket. A phone updated from a build without it needs one Set Up Over USB.
 
@@ -88,9 +90,9 @@ Jetpack Compose on the phone, SwiftUI on the Mac, Rust and Slint on Windows, and
 
 | **Component**        | **Technology**                                                                                                | **Description**                                                                            |
 | :------------------- | :------------------------------------------------------------------------------------------------------------ | :----------------------------------------------------------------------------------------- |
-| **Phone app**        | <img src="https://skillicons.dev/icons?i=kotlin,androidstudio,gradle" valign="middle" />                       | Kotlin and Compose (Material 3). Foreground service, in-app ADB client (RSA + TLS), Wi-Fi bootstrap. |
+| **Phone app**        | <img src="https://skillicons.dev/icons?i=kotlin,androidstudio,gradle" valign="middle" />                       | Kotlin and Compose (Material 3 Expressive, Google Sans Flex). Foreground service, in-app ADB client (RSA + TLS), Wi-Fi bootstrap. |
 | **Mac app**          | <img src="https://skillicons.dev/icons?i=swift,apple" valign="middle" />                                       | Swift Package: SwiftUI menu bar, AppKit viewer, AVFoundation and AudioToolbox decoding.    |
-| **Windows app**      | <img src="https://skillicons.dev/icons?i=rust,windows" valign="middle" />                                      | Rust: Slint UI (Material 3), WinRT Bluetooth LE, Media Foundation video, WASAPI audio, tray icon. Built by GitHub Actions. |
+| **Windows app**      | <img src="https://skillicons.dev/icons?i=rust,windows" valign="middle" />                                      | Rust: Slint UI (Material 3, Google Sans Flex), WinRT Bluetooth LE, Media Foundation video, WASAPI audio, tray icon. Built by GitHub Actions. |
 | **Connectivity**     | <img src="https://skillicons.dev/icons?i=rust" valign="middle" />                                              | [iroh](https://github.com/n0-computer/iroh) via `dumbpipe`: QUIC, hole punching, relay fallback. |
 | **Capture & input**  | <img src="https://raw.githubusercontent.com/Genymobile/scrcpy/refs/heads/master/app/data/scrcpy.png" width="40" valign="middle" /> | [scrcpy](https://github.com/Genymobile/scrcpy)'s server, bundled as-is, run by our shell-uid daemon. |
 | **ADB client**       | <img src="https://api.iconify.design/lucide/terminal.svg?color=%234F9CF9" width="36" valign="middle" />        | Adapted from [Shizuku](https://github.com/RikkaApps/Shizuku); talks to the phone's own adbd over loopback. |
@@ -113,9 +115,9 @@ Jetpack Compose on the phone, SwiftUI on the Mac, Rust and Slint on Windows, and
 
 1. **Phone:** download `Bridge-<version>.apk` from [Releases](https://github.com/Bonevane/Bridge/releases) and open it (allow installs from your browser when asked). Requires Android 11+ and an arm64 phone, i.e. anything from the last several years.
 2. **Mac:** download `Bridge-<version>.dmg`, open it and drag Bridge onto Applications. Everything it needs is inside the bundle.
-   **Windows:** download `Bridge-<version>-windows.zip` and unzip it anywhere. Keep the five files together.
+   **Windows:** download `Bridge-<version>-windows.zip` and unzip it anywhere. Keep the files together.
 
-   **Linux (alpha, x86_64):** download `Bridge-<version>-linux-x86_64.zip`, unzip it anywhere and run `Bridge`, keeping the three files together. It adds itself to your app menu. Needs BlueZ and, on X11, `libxkbcommon-x11`, which nearly every desktop has. GNOME shows no tray icon without the AppIndicator extension, and only KDE's notifications have a Reply box. **Not yet tested on real hardware:** reports are welcome.
+   **Linux (alpha, x86_64):** download `Bridge-<version>-linux-x86_64.zip`, unzip it anywhere and run `Bridge`, keeping the files together. It adds itself to your app menu. Needs BlueZ and, on X11, `libxkbcommon-x11`, which nearly every desktop has. GNOME shows no tray icon without the AppIndicator extension, and only KDE's notifications have a Reply box. **Not yet tested on real hardware:** reports are welcome.
 3. **Pair, once:** on the phone after allowing all permissions, enable Developer options → USB debugging. Plug in, click **Set Up Over USB** (Bridge's menu on the Mac; Actions or Settings → Pairing on Windows), accept "Allow USB debugging" on the phone with *Always allow*. Unplug. **Mirror Phone.** The first time on each Wi-Fi network Android asks "Allow wireless debugging on this network?"; tick *Always allow*.
 
 macOS will ask for Bluetooth and Notifications the first time; both are needed for the short-range link. On the Mac, Bluetooth pairs the phone in the usual way. Windows needs no Bluetooth pairing at all, and **don't pair the phone in Windows' Bluetooth settings**: it stops Bridge's link working (Bridge spots it and offers to unpair). A Mac and a PC can both be linked to the phone at the same time.
@@ -162,6 +164,8 @@ Then pair as in step 3 above.
 
 The phone window has a bar beside the picture for Back, Home, Recents, volume, rotate, screenshot, notifications, phone files and screen off. Shortcuts: ⌘B back · ⌘H home · ⌘R recents · ⌘N notifications · ⌘P power · ⌘O screen off · right-click back (Ctrl instead of ⌘ on Windows). Drop files on the window to send them to the phone's Download folder.
 
+**Codes:** turn on *Share codes with computers* in Bridge on the phone (under Banking and security). Codes from texts and email then arrive with a **Copy** button and wait in **Codes…** for ten minutes, named after whoever sent them. The same window shows your Google Authenticator codes, read by Bridge's helper even while the phone is locked in your pocket (Keep Ready, or a session, keeps the helper running).
+
 <br>
 
 ## <img src="https://api.iconify.design/lucide/map.svg?color=%234F9CF9" width="20" height="20">&nbsp; Roadmap
@@ -177,17 +181,22 @@ The phone window has a bar beside the picture for Back, Home, Recents, volume, r
 - [x] **File drop:** drag files onto the phone window
 - [x] **Notification mirroring:** works even with USB debugging off
 - [x] **Bluetooth link:** notifications and clipboard travel over BLE when the phone is nearby, so no tunnel has to stay open
-- [x] **Native interfaces:** Material 3 Expressive on the phone, a proper menu and Settings window on the Mac, Material 3 on Windows
+- [x] **Native interfaces:** Material 3 Expressive on the phone, a proper menu and Settings window on the Mac, Material 3 on Windows; Google Sans Flex on the phone and Windows
 - [x] **Windows client:** the same features in Rust; a Mac and a PC can be linked at once
 - [x] **Notification icons:** the phone's app icons on Mac and Windows notifications
 - [x] **Reply from notifications** on the computer, and clearing a notification on one side clears it on the other
 - [x] **Now Playing:** what the phone is playing, with its cover, a seek bar and controls, on the computer
 - [x] **Phone status:** battery, network and mode at a glance
-- [x] **Phone files:** browse the phone's storage and download from it, with search, no mirroring needed; transfers show progress
+- [x] **Phone files:** browse the phone's storage and download from it, no mirroring needed; sort, search a folder or the whole phone; transfers show progress
+- [x] **Health and updates:** problems on the phone show on every app before they break anything, and all three apps update themselves, checked against published checksums
+- [x] **Easy on the battery:** computers let go of the phone while they sleep, and Off can stop everything Bridge left running
+- [x] **Full notifications:** long messages come through whole, not just their first line
+- [x] **Sign-in codes:** codes from texts and email with a Copy button, and Google Authenticator's codes read from the locked phone
 - [ ] **Linux client:** built from the Windows code, in alpha until it's been tested on real hardware
 - [ ] **Internet notifications and clipboard on Windows** (the Mac has them)
 - [ ] **Images on the clipboard and Share to Bridge** from the phone
 - [ ] **Auto-pause** when a listed app comes to the foreground
+- [ ] **More authenticator apps** (2FAS, Ente Auth, Proton Pass, Bitwarden Authenticator, Microsoft Authenticator)
 - [ ] **Files over Bluetooth** as well as the tunnel
 - [ ] **Device pairing:** approve new computers on the phone instead of a bearer ticket
 - [ ] **iroh in-app:** replace the dumbpipe binary with the library; self-hosted relay
@@ -199,6 +208,7 @@ The phone window has a bar beside the picture for Back, Home, Recents, volume, r
 - [scrcpy](https://github.com/Genymobile/scrcpy): the server does the real work on the phone
 - [iroh](https://github.com/n0-computer/iroh) and [dumbpipe](https://github.com/n0-computer/dumbpipe): connectivity that just works
 - [Shizuku](https://github.com/RikkaApps/Shizuku): the in-app ADB client is adapted from theirs
+- [Google Sans Flex](https://github.com/googlefonts/googlesans-flex): the typeface on the phone and Windows, under the SIL Open Font License
 - [thedjchi's Shizuku fork](https://github.com/thedjchi/Shizuku/wiki): for the TCP-mode-and-intents trick that unlocked the banking-app problem
 - [awesome-readme](https://github.com/matiassingers/awesome-readme#readme): for listing this README among its examples [![Awesome](https://cdn.jsdelivr.net/gh/sindresorhus/awesome@d7305f38d29fed78fa85652e3a63e154dd8e8829/media/badge.svg)](https://github.com/matiassingers/awesome-readme#readme)
 
@@ -209,7 +219,7 @@ Bridge is released under the [Apache License 2.0](LICENSE). See `NOTICE` for the
 <div align="center">
 
 [![GitHub](https://img.shields.io/badge/GitHub-181717?style=flat&logo=github&logoColor=white)](https://github.com/bonevane)
-[![Portfolio](https://img.shields.io/badge/Portfolio-4285F4?style=flat&logo=googlechrome&logoColor=white)](https://bonevane.vercel.app)
+[![Portfolio](https://img.shields.io/badge/Portfolio-4285F4?style=flat&logo=googlechrome&logoColor=white)](https://bonevane.dev)
 [![Email](https://img.shields.io/badge/Email-34A853?style=flat&logo=gmail&logoColor=white)](mailto:rahmad.atomic44@gmail.com)
 
 </div>

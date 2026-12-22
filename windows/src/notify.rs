@@ -49,7 +49,7 @@ pub fn show(app: &str, title: &str, body: &str) {
         r#"<toast><visual><binding template="ToastGeneric"><text>{}</text><text>{}</text><text>{}</text></binding></visual><audio silent="true"/></toast>"#,
         escape(app), escape(title), escape(body)
     );
-    if let Err(e) = deliver(&xml, None, None) {
+    if let Err(e) = deliver(&xml, None, None, None) {
         crate::log!("notify", "toast failed: {e}");
     }
 }
@@ -63,10 +63,18 @@ pub fn show_phone(n: &crate::protocol::PhoneNotification, events: Sender<Event>)
         .filter(|p| p.exists())
         .map(|p| format!(r#"<image placement="appLogoOverride" hint-crop="circle" src="{}"/>"#, escape(&p.to_string_lossy())))
         .unwrap_or_default();
-    let actions = if n.replyable && n.id != 0 {
-        r#"<actions><input id="reply" type="text" placeHolderContent="Reply"/><action content="Send" arguments="reply" hint-inputId="reply" activationType="foreground"/></actions>"#
+    // A sign-in code gets a Copy code button, beside Reply when there is one.
+    let copy = if !n.code.is_empty() && n.id != 0 {
+        r#"<action content="Copy code" arguments="copy" activationType="foreground"/>"#
     } else {
         ""
+    };
+    let actions = if n.replyable && n.id != 0 {
+        format!(r#"<actions><input id="reply" type="text" placeHolderContent="Reply"/><action content="Send" arguments="reply" hint-inputId="reply" activationType="foreground"/>{copy}</actions>"#)
+    } else if !copy.is_empty() {
+        format!("<actions>{copy}</actions>")
+    } else {
+        String::new()
     };
     // App name first, as on the Mac: it's the most useful thing to see.
     let xml = format!(
@@ -74,7 +82,7 @@ pub fn show_phone(n: &crate::protocol::PhoneNotification, events: Sender<Event>)
         escape(&n.app), escape(&n.title), escape(&n.body)
     );
     let id = (n.id != 0).then_some(n.id);
-    if let Err(e) = deliver(&xml, id, Some(events)) {
+    if let Err(e) = deliver(&xml, id, Some(events), (!n.code.is_empty()).then(|| n.code.clone())) {
         crate::log!("notify", "toast failed: {e}");
     }
 }
@@ -91,7 +99,7 @@ pub fn remove(id: u32) {
     }
 }
 
-fn deliver(xml: &str, id: Option<u32>, events: Option<Sender<Event>>) -> windows::core::Result<()> {
+fn deliver(xml: &str, id: Option<u32>, events: Option<Sender<Event>>, code: Option<String>) -> windows::core::Result<()> {
     let doc = XmlDocument::new()?;
     doc.LoadXml(&HSTRING::from(xml))?;
     let toast = ToastNotification::CreateToastNotification(&doc)?;
@@ -103,6 +111,12 @@ fn deliver(xml: &str, id: Option<u32>, events: Option<Sender<Event>>) -> windows
         toast.Activated(&TypedEventHandler::new(move |_: &Option<ToastNotification>, args: &Option<windows::core::IInspectable>| {
             let Some(args) = args else { return Ok(()) };
             let Ok(args) = args.cast::<ToastActivatedEventArgs>() else { return Ok(()) };
+            if args.Arguments()?.to_string() == "copy" {
+                if let Some(code) = &code {
+                    let _ = tx.send(Event::ToastCopy(code.clone()));
+                }
+                return Ok(());
+            }
             if args.Arguments()?.to_string() == "reply" {
                 let text = args
                     .UserInput()

@@ -74,6 +74,17 @@ class MainActivity : ComponentActivity() {
                     onLockDown = {
                         Thread { DaemonManager.stop(this, force = true) }.start()
                     },
+                    onStopEverything = {
+                        Thread {
+                            // USB debugging off ends the helper and the clipboard
+                            // server with it (they live in adbd's process group).
+                            TunnelState.log("Stop everything: ${DaemonManager.stop(this, force = true)}")
+                        }.start()
+                        // Android keeps Bridge's notification listener bound
+                        // while access is granted; let go of it until a mode
+                        // is switched on again (setMode rebinds).
+                        runCatching { NotificationService.current?.requestUnbind() }
+                    },
                     onKeepReadyChange = { on ->
                         Prefs.setKeepReady(this, on)
                         if (on) TunnelService.current?.policy?.maybeStart("setting turned on")
@@ -131,11 +142,9 @@ class MainActivity : ComponentActivity() {
         // settings. Starting again is harmless if the link is already up.
         TunnelService.current?.ble?.let { runCatching { it.start() } }
         // Back from Xiaomi's Autostart screen, say: MIUI refused the listener
-        // while Autostart was off and won't try again by itself.
-        if (NotificationRelay.hasAccess(this)) runCatching {
-            android.service.notification.NotificationListenerService.requestRebind(
-                android.content.ComponentName(this, NotificationService::class.java))
-        }
+        // while Autostart was off and won't try again by itself. Not while
+        // Bridge is Off: Stop everything let go of it on purpose.
+        if (Prefs.wantRunning(this)) rebindNotificationListener()
     }
 
     override fun onNewIntent(intent: Intent) {
@@ -155,19 +164,28 @@ class MainActivity : ComponentActivity() {
             Mode.NEARBY -> { Prefs.setTunnelEnabled(this, false); TunnelService.setTunnel(this, false) }
             Mode.ANYWHERE -> { Prefs.setTunnelEnabled(this, true); TunnelService.setTunnel(this, true) }
         }
+        if (mode != Mode.OFF) rebindNotificationListener()
     }
 
     /** The Mac's "Set up over USB" button opens the app with ACTION_START. */
     private fun handleIntent(intent: Intent?) {
-        if (intent?.action == TunnelService.ACTION_START || Prefs.wantRunning(this)) {
+        // This screen is exported (it's the launcher), so any app can send
+        // these actions. Only obey them after a computer's Set Up Over USB has
+        // armed them through the shell-only TicketProvider.
+        val action = intent?.action
+        val setupAction = action == TunnelService.ACTION_START || action == ACTION_NEARBY || action == ACTION_AUTHORIZE
+        val armed = Prefs.shellArmedUntil(this) > System.currentTimeMillis()
+        if (setupAction && !armed) TunnelState.log("Ignored $action: not sent by Set Up Over USB")
+        val ok = setupAction && armed
+        if ((ok && action == TunnelService.ACTION_START) || Prefs.wantRunning(this)) {
             TunnelService.start(this)
         }
         // Set Up Over USB needs a ticket, and only a running tunnel makes one,
         // so setup switches the tunnel on and switches it back to Nearby when
         // it's done (ACTION_NEARBY). The mode the user picked is untouched.
-        if (intent?.action == TunnelService.ACTION_START) TunnelService.setTunnel(this, true, remember = false)
-        if (intent?.action == ACTION_NEARBY && !Prefs.tunnelEnabled(this)) TunnelService.setTunnel(this, false, remember = false)
-        if (intent?.action == ACTION_AUTHORIZE) authorizeKey()
+        if (ok && action == TunnelService.ACTION_START) TunnelService.setTunnel(this, true, remember = false)
+        if (ok && action == ACTION_NEARBY && !Prefs.tunnelEnabled(this)) TunnelService.setTunnel(this, false, remember = false)
+        if (ok && action == ACTION_AUTHORIZE) authorizeKey()
     }
 
     /**
@@ -189,6 +207,13 @@ class MainActivity : ComponentActivity() {
                 TunnelState.log("Key not accepted: ${it.message}")
             }
         }.start()
+    }
+
+    private fun rebindNotificationListener() {
+        if (NotificationRelay.hasAccess(this)) runCatching {
+            android.service.notification.NotificationListenerService.requestRebind(
+                android.content.ComponentName(this, NotificationService::class.java))
+        }
     }
 
     /// Asks for one permission: a runtime prompt where that applies, otherwise
@@ -219,7 +244,13 @@ class MainActivity : ComponentActivity() {
         // Ticket and pairing secret together: the Mac needs both, and the
         // copy-paste route is the only one that doesn't go over the cable.
         getSystemService(ClipboardManager::class.java)
-            .setPrimaryClip(ClipData.newPlainText("Bridge ticket", "$ticket ${Prefs.pairSecret(this)}"))
+            .setPrimaryClip(ClipData.newPlainText("Bridge ticket", "$ticket ${Prefs.pairSecret(this)}").apply {
+                // Sensitive: Android then hides it in its "copied" preview and
+                // keyboard suggestions (ClipDescription.EXTRA_IS_SENSITIVE, API 33).
+                description.extras = android.os.PersistableBundle().apply {
+                    putBoolean("android.content.extra.IS_SENSITIVE", true)
+                }
+            })
         Toast.makeText(this, "Ticket copied", Toast.LENGTH_SHORT).show()
     }
 

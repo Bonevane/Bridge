@@ -375,6 +375,19 @@ class TunnelService : Service() {
                 TunnelState.update("dumbpipe is missing. Run scripts/fetch-dumbpipe.sh and rebuild.", ready = false)
                 return
             }
+            // The tunnel delivers your computers' streams, each opening with
+            // the pairing secret, to whatever listens on this port. If that
+            // isn't Bridge (another app took it first), don't open the tunnel.
+            val p = proxy
+            if (p != null && !p.isListening) {
+                runCatching { p.start() }.onFailure { TunnelState.log("Proxy port: ${it.message}") }
+            }
+            if (proxy?.isListening != true) {
+                TunnelState.update("Something else is using Bridge's port ${ControlProxy.PORT}, so the tunnel stays off. " +
+                    "Restarting the phone clears it.", ready = false)
+                Thread.sleep(15_000)
+                continue
+            }
             TunnelState.update("Starting...", ready = false)
             try {
                 val builder = ProcessBuilder(

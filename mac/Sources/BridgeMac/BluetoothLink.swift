@@ -27,6 +27,11 @@ final class BluetoothLink: NSObject {
         didSet { if state != oldValue { onStateChange?(state) } }
     }
     var onStateChange: ((LinkState) -> Void)?
+    /// Every time the phone proves itself, including a phone app that
+    /// restarted under a connection that stayed up (state stays .linked
+    /// then, so onStateChange doesn't fire). Whatever the phone keeps only in
+    /// memory (open twin apps, this Mac's name) must be resent here.
+    var onVerified: (() -> Void)?
     private static let service = CBUUID(string: "b71d0001-5c8f-4b1e-9a3a-3f1f0a7c9e11")
     private static let txUUID = CBUUID(string: "b71d0002-5c8f-4b1e-9a3a-3f1f0a7c9e11")   // phone → Mac
     private static let rxUUID = CBUUID(string: "b71d0003-5c8f-4b1e-9a3a-3f1f0a7c9e11")   // Mac → phone
@@ -46,6 +51,9 @@ final class BluetoothLink: NSObject {
     private static let typeMedia: UInt8 = 9
     /// Album art: "<key>\t<base64 JPEG>".
     private static let typeArt: UInt8 = 10
+    /// Authenticator codes, answering `codes`: "ok <phone ms>" then
+    /// "account\tcode" lines, or "err <why>" (Codes.kt).
+    private static let typeCodes: UInt8 = 11
 
     private var central: CBCentralManager?
     private var phone: CBPeripheral?
@@ -77,6 +85,8 @@ final class BluetoothLink: NSObject {
     var onMedia: (([String: String]) -> Void)?
     /// Album art: its key and JPEG bytes.
     var onArt: ((String, Data) -> Void)?
+    /// The phone's answer to `codes`, as text (see typeCodes).
+    var onCodes: ((String) -> Void)?
 
     /// True while the phone is connected and subscribed.
     private(set) var isLinked = false {
@@ -232,6 +242,11 @@ final class BluetoothLink: NSObject {
         send(type: Self.typeCommand, text: "sync")
     }
 
+    /// Asks the phone for Authenticator's codes; the answer comes to onCodes.
+    func requestCodes() {
+        send(type: Self.typeCommand, text: "codes")
+    }
+
     /// Tells the phone this computer's name, for its Computers list and chips.
     func hello(name: String) {
         send(type: Self.typeCommand, text: "hello mac \(name)")
@@ -315,6 +330,7 @@ final class BluetoothLink: NSObject {
             state = .linked
             lastHeard = Date()
             log("Bluetooth: linked to the phone (verified)")
+            onVerified?()
         default:
             break
         }
@@ -355,6 +371,7 @@ final class BluetoothLink: NSObject {
         case Self.typeNotification: onNotification(text)
         case Self.typeClipboard: onClipboard(text)
         case Self.typePing: break        // liveness only
+        case Self.typeCodes: onCodes?(text)
         case Self.typeRemoved:
             if let id = Int(text.trimmingCharacters(in: .whitespaces)) { onRemoved?(id) }
         case Self.typeMedia:

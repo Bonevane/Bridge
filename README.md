@@ -200,7 +200,6 @@ The phone window has a bar beside the picture for Back, Home, Recents, volume, r
 - [ ] **Files over Bluetooth** as well as the tunnel
 - [ ] **Device pairing:** approve new computers on the phone instead of a bearer ticket
 - [ ] **iroh in-app:** replace the dumbpipe binary with the library; self-hosted relay
-- [ ] **Linux client**
 
 <br>
 

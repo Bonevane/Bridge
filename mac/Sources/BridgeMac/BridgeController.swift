@@ -260,13 +260,16 @@ final class BridgeController: ObservableObject {
     }()
 
     func appendLog(_ text: String, source: String? = nil) {
+        var added: [String] = []
         for raw in text.split(whereSeparator: \.isNewline) where !raw.isEmpty {
             // dumbpipe prints this Mac's own iroh key on start; the log is
             // copyable and goes to a file, so keep the key out of it.
             let line = raw.hasPrefix("using secret key") ? Substring("using secret key (redacted)") : raw
             let stamp = Self.logClock.string(from: Date())
-            log.append(stamp + " " + (source.map { "[\($0)] \(line)" } ?? String(line)))
+            added.append(stamp + " " + (source.map { "[\($0)] \(line)" } ?? String(line)))
         }
+        log.append(contentsOf: added)
+        LogFile.append(added)
         if log.count > 400 {
             log.removeFirst(log.count - 400)
         }
@@ -558,21 +561,38 @@ final class BridgeController: ObservableObject {
         p.executableURL = URL(fileURLWithPath: dumbpipe)
         p.arguments = ["connect-tcp", "--addr", serial, ticket.trimmingCharacters(in: .whitespacesAndNewlines)]
         p.environment = Shell.environment
-        streamOutput(of: p, source: "tunnel")
+        TunnelWatch.watch(p, port: localPort) { line in
+            Task { @MainActor in BridgeController.shared.appendLog(line, source: "tunnel") }
+        }
         return p
     }
 
-    /// Kills any dumbpipe listening on `port` and returns their pids.
-    nonisolated static func reapStaleTunnel(port: Int) -> [Int32] {
+    /// Kills any dumbpipe listening on `port` (and running for at least
+    /// `olderThan` seconds) and returns their pids.
+    nonisolated static func reapStaleTunnel(port: Int, olderThan: TimeInterval = 0) -> [Int32] {
         let listeners = Shell.run("/usr/sbin/lsof", ["-tiTCP:\(port)", "-sTCP:LISTEN"], timeout: 5).output
         var killed: [Int32] = []
         for pid in listeners.split(whereSeparator: \.isNewline).compactMap({ Int32($0.trimmingCharacters(in: .whitespaces)) }) {
             let command = Shell.run("/bin/ps", ["-o", "comm=", "-p", "\(pid)"], timeout: 5).output
             guard command.contains("dumbpipe") else { continue }   // never kill someone else's server
+            if olderThan > 0 {
+                let age = Shell.run("/bin/ps", ["-o", "etime=", "-p", "\(pid)"], timeout: 5).output
+                guard let seconds = secondsRunning(age), seconds >= olderThan else { continue }
+            }
             kill(pid, SIGTERM)
             killed.append(pid)
         }
         return killed
+    }
+
+    /// ps's elapsed time, "[[days-]hours:]minutes:seconds", in seconds.
+    nonisolated static func secondsRunning(_ etime: String) -> TimeInterval? {
+        let parts = etime.trimmingCharacters(in: .whitespacesAndNewlines).split(separator: "-")
+        guard let clock = parts.last, parts.count <= 2 else { return nil }
+        let fields = clock.split(separator: ":").map { Double($0) }
+        guard fields.count >= 2, !fields.contains(nil) else { return nil }
+        let days = parts.count == 2 ? Double(parts[0]) ?? 0 : 0
+        return days * 86400 + fields.compactMap { $0 }.reduce(0) { $0 * 60 + $1 }
     }
 
     /// The tunnel and helper are up for the Phone Files window only (no video).
@@ -1541,21 +1561,6 @@ final class BridgeController: ObservableObject {
                 stopProcesses()
                 fail("Lost the connection to the phone.")
             }
-        }
-    }
-
-    private func streamOutput(of process: Process, source: String) {
-        let pipe = Pipe()
-        process.standardOutput = pipe
-        process.standardError = pipe
-        pipe.fileHandleForReading.readabilityHandler = { handle in
-            let data = handle.availableData
-            if data.isEmpty {
-                handle.readabilityHandler = nil
-                return
-            }
-            let text = String(decoding: data, as: UTF8.self)
-            Task { @MainActor in BridgeController.shared.appendLog(text, source: source) }
         }
     }
 }

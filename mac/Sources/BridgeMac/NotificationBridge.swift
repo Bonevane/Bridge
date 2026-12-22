@@ -48,14 +48,17 @@ final class NotificationBridge {
                 p.executableURL = URL(fileURLWithPath: dumbpipe)
                 p.arguments = ["connect-tcp", "--addr", "127.0.0.1:\(port)", ticket]
                 p.environment = Shell.environment
-                p.standardOutput = FileHandle.nullDevice
-                p.standardError = FileHandle.nullDevice
+                TunnelWatch.watch(p, port: port, log: log)
                 try? p.run()
                 ownTunnel = p; startedOwn = true
                 Thread.sleep(forTimeInterval: 3)
             }
             let connected = listen(port: port)
             if startedOwn { ownTunnel?.terminate(); ownTunnel = nil }
+            // The port may still be held by a tunnel that leads nowhere (the
+            // app's, or one left over): if the phone doesn't answer through
+            // it, clear it so the next round starts a fresh one.
+            if enabled && !startedOwn { TunnelWatch.checkNow(port: port, log: log) }
             // Back off when the phone isn't answering, so an unreachable phone
             // doesn't mean spawning a tunnel every few seconds all day.
             if enabled { Thread.sleep(forTimeInterval: connected ? 5 : 60) }
@@ -65,7 +68,10 @@ final class NotificationBridge {
     /// Returns true if it actually got a stream, so the caller knows how long to wait.
     @discardableResult
     private func listen(port: Int) -> Bool {
-        guard let s = try? TCPStream(port: port, timeout: 0) else { return false }
+        // The phone sends a blank line every 30 s, so 75 s of silence means
+        // the tunnel died under us (dumbpipe keeps the local socket open when
+        // it loses the relay, so the read would otherwise wait forever).
+        guard let s = try? TCPStream(port: port, timeout: 75) else { return false }
         do {
             try s.write("NOTIF\n")
             let reply = try s.readLine()
@@ -86,7 +92,7 @@ final class NotificationBridge {
         log("Mirroring phone notifications.")
 
         while enabled {
-            guard let line = try? s.readLine() else { break }   // nil = phone gone
+            guard let line = try? s.readLine() else { break }   // nil = phone gone, or 75 s of silence
             if line.isEmpty { continue }                            // keepalive
             let parts = line.components(separatedBy: "\t")
             guard parts.count >= 3 else { continue }

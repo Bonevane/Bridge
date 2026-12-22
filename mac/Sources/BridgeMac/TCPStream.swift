@@ -74,6 +74,16 @@ final class TCPStream {
         return out
     }
 
+    /// The next byte, or nil if nothing arrived within the read timeout. A quiet
+    /// stream isn't a broken one, so callers can check before giving up on it.
+    func readByteIfAny() throws -> UInt8? {
+        var byte: UInt8 = 0
+        let n = Darwin.read(fd, &byte, 1)
+        if n < 0, errno == EAGAIN || errno == EWOULDBLOCK { return nil }
+        guard n > 0 else { throw StreamError.closed }
+        return byte
+    }
+
     /// Whatever has arrived, up to `max` bytes; empty means the other side closed.
     func readSome(_ max: Int) throws -> [UInt8] {
         var out = [UInt8](repeating: 0, count: max)

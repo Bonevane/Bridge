@@ -28,6 +28,10 @@ const RELAY_TROUBLE: [&str; 5] = [
     "Ping timeout",
 ];
 
+/// iroh reports those as warnings, and dumbpipe prints only errors unless
+/// asked: this asks, for the relay code alone.
+const LOG_FILTER: &str = "error,iroh::socket::transports::relay=warn";
+
 pub struct Tunnel {
     child: Child,
     relay_trouble: std::sync::Arc<std::sync::atomic::AtomicBool>,
@@ -49,6 +53,8 @@ impl Tunnel {
         let mut command = Command::new(&exe);
         command
             .args(["connect-tcp", "--addr", &format!("127.0.0.1:{LOCAL_PORT}"), ticket])
+            .env("RUST_LOG", LOG_FILTER)
+            .env("NO_COLOR", "1") // no terminal colour codes in the log
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::piped())

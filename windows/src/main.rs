@@ -1577,6 +1577,10 @@ impl App {
                 }
             }
             Event::FileProgress(text, frac) => {
+                // A moving transfer proves the phone is there, even if it fills
+                // the link so well that the watchdog's ping can't get through.
+                self.session_ping_misses = 0;
+                self.session_ping_at = Instant::now();
                 self.show_transfer(&text, frac);
                 return;
             }

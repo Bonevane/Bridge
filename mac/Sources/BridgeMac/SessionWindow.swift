@@ -338,7 +338,6 @@ final class InputView: NSView {
         layer?.cornerCurve = .continuous
         layer?.masksToBounds = true
         autoresizesSubviews = true
-        player.autoresizingMask = [.width, .height]
         addSubview(player)
         registerForDraggedTypes([.fileURL])   // drop files to send them to the phone
     }
@@ -379,8 +378,13 @@ final class InputView: NSView {
 
     func note(_ text: String?, for seconds: Double?) { noteModel.show(text, for: seconds) }
 
+    /// Video sizes are rounded, and Android fills what's left over with a thin
+    /// black line. The picture spills this much over each edge, which hides it.
+    private static let spill: CGFloat = 0.003
+
     override func layout() {
         super.layout()
+        player.frame = bounds.insetBy(dx: -bounds.width * Self.spill, dy: -bounds.height * Self.spill)
         let height = min(bounds.height, 110)
         noteView.frame = NSRect(x: 12, y: bounds.height - height - 12, width: bounds.width - 24, height: height)
     }
@@ -390,12 +394,13 @@ final class InputView: NSView {
     override var acceptsFirstResponder: Bool { true }
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
 
-    /// View point → phone video coordinates (the window keeps the video's aspect, so it's a plain scale).
+    /// View point → phone video coordinates (the window keeps the video's aspect, so it's a plain scale, less the spill).
     private func position(for event: NSEvent) -> ScrcpyProtocol.Position? {
         guard let session = owner.session, session.videoWidth > 0 else { return nil }
         let p = convert(event.locationInWindow, from: nil)
-        let x = Int32((p.x / bounds.width * CGFloat(session.videoWidth)).rounded())
-        let y = Int32((p.y / bounds.height * CGFloat(session.videoHeight)).rounded())
+        func along(_ part: CGFloat) -> CGFloat { (part + Self.spill) / (1 + 2 * Self.spill) }
+        let x = Int32((along(p.x / bounds.width) * CGFloat(session.videoWidth)).rounded())
+        let y = Int32((along(p.y / bounds.height) * CGFloat(session.videoHeight)).rounded())
         return ScrcpyProtocol.Position(x: x, y: y, width: session.videoWidth, height: session.videoHeight)
     }
 

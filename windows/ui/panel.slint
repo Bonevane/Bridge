@@ -1,0 +1,407 @@
+// The panel that opens from the tray icon, like the Mac's menu: the phone,
+// what it's playing, the way to its files, apps and codes, and a few switches.
+import { Theme, Icon, Label, Muted, Card, PillButton, IconButton, Toggle, Spinner } from "theme.slint";
+import { AppState, GlassState } from "state.slint";
+
+// One of the panel's pieces: a card of frosted glass. They float on their own,
+// like the Mac's, with no box around them all.
+component Piece inherits Rectangle {
+    in property <brush> over: transparent;   // on top of the glass, while hovered
+    in property <bool> solid: false;         // has its own background instead (the song)
+    border-radius: 20px;
+    drop-shadow-blur: 16px;
+    drop-shadow-offset-y: 3px;
+    drop-shadow-color: GlassState.kind == 2 ? transparent : #00000060;
+    background: GlassState.kind == 2 ? #161b2c99 : Theme.surface;
+    Rectangle {
+        width: 100%; height: 100%;
+        border-radius: root.border-radius;
+        clip: true;
+        if GlassState.kind == 1 && !root.solid : Image {
+            x: GlassState.x - root.absolute-position.x;
+            y: GlassState.y - root.absolute-position.y;
+            width: GlassState.width;
+            height: GlassState.height;
+            source: GlassState.picture;
+            image-fit: fill;
+            image-rendering: smooth;
+        }
+        @children
+        Rectangle { background: root.over; }
+    }
+    // Light catching the edge.
+    Rectangle {
+        border-radius: root.border-radius;
+        border-width: 1px;
+        border-color: @linear-gradient(180deg, #ffffff30, #ffffff14 40%, #ffffff1c);
+    }
+}
+
+// The phone's lock screen in small: its wallpaper and a stacked clock.
+component PhonePicture inherits Rectangle {
+    width: 64px;
+    height: 144px;
+    border-radius: 11px;
+    clip: true;
+    background: #05213b;
+    Image {
+        width: 100%; height: 100%;
+        source: AppState.has-wallpaper ? AppState.wallpaper : @image-url("icons/wallpaper.svg");
+        image-fit: cover;
+        image-rendering: smooth;
+    }
+    // A shade darker, as lock screens do, so the digits read on any picture.
+    if AppState.has-wallpaper && !AppState.dark-clock : Rectangle { background: #00000024; }
+    property <color> ink: AppState.dark-clock ? #1a1f2b : #edf5ff;
+    Text {
+        y: 72px - 34px; height: 34px; width: 100%;
+        text: AppState.hours; color: root.ink; font-family: "Bridge Clock"; font-size: 36px;
+        horizontal-alignment: center; vertical-alignment: center;
+    }
+    Text {
+        y: 72px - 4px; height: 34px; width: 100%;
+        text: AppState.minutes; color: root.ink; font-family: "Bridge Clock"; font-size: 36px;
+        horizontal-alignment: center; vertical-alignment: center;
+    }
+}
+
+component Works inherits HorizontalLayout {
+    in property <image> icon;
+    in property <string> text;
+    in property <color> tint;
+    spacing: 7px;
+    alignment: start;
+    VerticalLayout { alignment: center; Icon { source: root.icon; tint: root.tint; width: 15px; height: 15px; } }
+    Muted { text: root.text; font-size: 12px; wrap: no-wrap; vertical-alignment: center; }
+}
+
+component TextLink inherits Text {
+    callback clicked();
+    color: Theme.primary; font-family: Theme.font; font-size: 12px; font-weight: 600;
+    TouchArea { mouse-cursor: MouseCursor.pointer; clicked => { root.clicked(); } }
+}
+
+component PhoneCard inherits Piece {
+    HorizontalLayout {
+        padding: 14px;
+        spacing: 14px;
+        VerticalLayout { alignment: start; PhonePicture { opacity: AppState.linked || AppState.primary-quiet ? 1 : 0.55; } }
+        VerticalLayout {
+            horizontal-stretch: 1;
+            HorizontalLayout {
+                height: 22px;
+                spacing: 4px;
+                Label { text: AppState.phone-name; font-size: 15.5px; font-weight: 650; overflow: elide; vertical-alignment: center; horizontal-stretch: 1; }
+                if AppState.paired : IconButton {
+                    width: 26px; height: 26px; icon-size: 17px; y: -2px;
+                    source: @image-url("icons/refresh-cw.svg"); hint: "Reconnect";
+                    turn: AppState.refreshing ? 360deg : 0deg;
+                    turn-time: AppState.refreshing ? 900ms : 0ms;
+                    clicked => { AppState.refresh(); }
+                }
+            }
+            HorizontalLayout {
+                height: 17px;
+                alignment: start;
+                spacing: 5px;
+                Muted { text: AppState.status-word; font-size: 12px; wrap: no-wrap; vertical-alignment: center; }
+                if AppState.phone-network != "" : Muted { text: "·"; font-size: 12px; vertical-alignment: center; }
+                if AppState.phone-network == "Wi-Fi" || AppState.phone-network == "Mobile" : VerticalLayout {
+                    alignment: center;
+                    Icon { source: AppState.phone-network == "Wi-Fi" ? @image-url("icons/wifi.svg") : @image-url("icons/cellular.svg"); width: 14px; height: 14px; }
+                }
+                if AppState.phone-network == "Offline" : Muted { text: "Offline"; font-size: 12px; wrap: no-wrap; vertical-alignment: center; }
+                if AppState.phone-battery >= 0 : Muted { text: "·"; font-size: 12px; vertical-alignment: center; }
+                if AppState.phone-battery >= 0 : HorizontalLayout {
+                    spacing: 1px;
+                    VerticalLayout {
+                        alignment: center;
+                        Icon {
+                            source: AppState.phone-charging ? @image-url("icons/bolt.svg") : @image-url("icons/battery.svg");
+                            tint: AppState.phone-charging ? Theme.good : AppState.phone-battery < 20 ? Theme.warn : Theme.on-surface-variant;
+                            width: 14px; height: 14px;
+                        }
+                    }
+                    Muted { text: AppState.phone-battery + "%"; font-size: 12px; vertical-alignment: center; wrap: no-wrap; }
+                }
+            }
+            Rectangle { height: 11px; }
+            if AppState.note-kind == 0 : VerticalLayout {
+                spacing: 5px;
+                Works { icon: @image-url("icons/bell.svg"); text: AppState.notifications-work ? "Notifications" : "Notifications off"; tint: AppState.notifications-work ? Theme.good : Theme.outline; }
+                Works { icon: @image-url("icons/clipboard.svg"); text: AppState.clipboard-text; tint: AppState.clipboard-state == 2 ? Theme.good : AppState.clipboard-state == 1 ? Theme.warn : Theme.outline; }
+            }
+            if AppState.note-kind == 1 : Muted { text: AppState.note; font-size: 12px; }
+            if AppState.note-kind >= 2 : HorizontalLayout {
+                spacing: 7px;
+                VerticalLayout {
+                    alignment: start;
+                    if AppState.note-kind == 2 : Spinner {}
+                    if AppState.note-kind > 2 : Icon { source: @image-url("icons/warning.svg"); tint: AppState.note-kind == 4 ? Theme.bad : Theme.warn; width: 16px; height: 16px; }
+                }
+                VerticalLayout {
+                    horizontal-stretch: 1;
+                    spacing: 5px;
+                    Muted { text: AppState.note; font-size: 12px; color: Theme.on-surface; }
+                    if AppState.note-action != "" || AppState.note-more != "" : HorizontalLayout {
+                        alignment: start;
+                        spacing: 12px;
+                        if AppState.note-action != "" : TextLink { text: AppState.note-action; clicked => { AppState.note-fix(); } }
+                        if AppState.note-more != "" : TextLink { text: AppState.note-more; clicked => { AppState.open-settings-tab(1); } }
+                    }
+                }
+            }
+            Rectangle { min-height: 10px; vertical-stretch: 1; }
+            PillButton { text: AppState.primary-text; kind: AppState.primary-quiet ? "tonal" : "filled"; clicked => { AppState.primary(); } }
+        }
+    }
+}
+
+component CodeCard inherits Piece {
+    HorizontalLayout {
+        padding: 9px; padding-left: 14px; padding-right: 12px;
+        spacing: 12px;
+        VerticalLayout {
+            alignment: center;
+            Icon { source: AppState.code-mail ? @image-url("icons/mail.svg") : @image-url("icons/message.svg"); tint: Theme.good; }
+        }
+        VerticalLayout {
+            alignment: center;
+            horizontal-stretch: 1;
+            Muted { text: AppState.code-from + " code"; font-size: 12px; wrap: no-wrap; overflow: elide; }
+            Label { text: AppState.code-text; font-size: 18px; font-weight: 700; }
+        }
+        VerticalLayout { alignment: center; PillButton { text: AppState.code-copied ? "Copied" : "Copy"; clicked => { AppState.copy-code(); } } }
+    }
+}
+
+component MediaButton inherits Rectangle {
+    in property <image> source;
+    in property <string> hint;
+    in property <length> icon-size: 22px;
+    callback clicked();
+    width: 30px;
+    height: 30px;
+    border-radius: 15px;
+    background: area.pressed ? #ffffff3a : area.has-hover ? #ffffff24 : transparent;
+    accessible-role: button;
+    accessible-label: root.hint;
+    accessible-action-default => { root.clicked(); }
+    Icon { source: root.source; tint: white; width: root.icon-size; height: root.icon-size; }
+    area := TouchArea { clicked => { root.clicked(); } }
+}
+
+// What the phone is playing, coloured by its cover, with a bar you can drag.
+component SongCard inherits Piece {
+    solid: true;
+    property <float> dragging: -1;   // 0..1 while the bar is held
+    Rectangle { background: @linear-gradient(180deg, #454d6b, #2b3047); }
+    if AppState.media-has-art : Image { width: 100%; height: 100%; source: AppState.media-glow; image-fit: cover; image-rendering: smooth; }
+    VerticalLayout {
+        padding: 12px;
+        spacing: 7px;
+        HorizontalLayout {
+            spacing: 11px;
+            Rectangle {
+                width: 52px; height: 52px;
+                border-radius: 9px;
+                clip: true;
+                background: #ffffff1f;
+                if AppState.media-has-art : Image { source: AppState.media-art; width: 100%; height: 100%; image-fit: cover; image-rendering: smooth; }
+                if !AppState.media-has-art : Icon { source: @image-url("icons/music.svg"); tint: #ffffffb0; width: 24px; height: 24px; }
+            }
+            VerticalLayout {
+                alignment: center;
+                horizontal-stretch: 1;
+                spacing: 1px;
+                Label { text: AppState.media-title; font-size: 14px; font-weight: 650; color: white; overflow: elide; }
+                // The app's name only where there's room for all of it.
+                line := Rectangle {
+                    width: 132px;   // what the cover and the buttons leave
+                    height: 16px;
+                    Text {
+                        width: 132px;
+                        text: AppState.media-artist == "" ? AppState.media-app : AppState.media-app == "" || full.preferred-width > 132px ? AppState.media-artist : full.text;
+                        color: #ffffffbf; font-family: Theme.font; font-size: 12px; overflow: elide;
+                    }
+                    full := Text { visible: false; text: AppState.media-artist + " · " + AppState.media-app; font-family: Theme.font; font-size: 12px; }
+                }
+            }
+            HorizontalLayout {
+                VerticalLayout { alignment: center; MediaButton { source: @image-url("icons/skip-previous.svg"); hint: "Previous"; clicked => { AppState.media("prev"); } } }
+                VerticalLayout { alignment: center; MediaButton { source: AppState.media-playing ? @image-url("icons/pause.svg") : @image-url("icons/play.svg"); hint: AppState.media-playing ? "Pause" : "Play"; icon-size: 26px; clicked => { AppState.media("toggle"); } } }
+                VerticalLayout { alignment: center; MediaButton { source: @image-url("icons/skip-next.svg"); hint: "Next"; clicked => { AppState.media("next"); } } }
+            }
+        }
+        if AppState.media-length != "" : HorizontalLayout {
+            height: 15px;
+            spacing: 8px;
+            Text { text: AppState.media-elapsed; color: #ffffffd0; font-family: Theme.font; font-size: 11px; vertical-alignment: center; }
+            Rectangle {
+                horizontal-stretch: 1;
+                Rectangle {
+                    height: root.dragging >= 0 ? 8px : 5px;
+                    border-radius: self.height / 2;
+                    background: #ffffff40;
+                    Rectangle {
+                        x: 0;
+                        width: max(parent.height, parent.width * (root.dragging >= 0 ? root.dragging : AppState.media-position));
+                        height: parent.height;
+                        border-radius: parent.border-radius;
+                        background: #ffffffe6;
+                    }
+                }
+                TouchArea {
+                    mouse-cursor: MouseCursor.pointer;
+                    pointer-event(e) => {
+                        if (e.kind == PointerEventKind.down || (e.kind == PointerEventKind.move && self.pressed)) {
+                            root.dragging = clamp(self.mouse-x / self.width, 0, 1);
+                        } else if (e.kind == PointerEventKind.up && root.dragging >= 0) {
+                            AppState.seek(root.dragging);
+                            root.dragging = -1;
+                        }
+                    }
+                }
+            }
+            Text { text: AppState.media-length; color: #ffffffd0; font-family: Theme.font; font-size: 11px; vertical-alignment: center; }
+        }
+    }
+}
+
+component BigButton inherits Piece {
+    in property <image> icon;
+    in property <string> text;
+    callback clicked();
+    height: 68px;
+    preferred-width: 0px;   // so all three come out equal
+    min-width: 0px;
+    horizontal-stretch: 1;
+    over: area.pressed ? #ffffff24 : area.has-hover ? #ffffff14 : transparent;
+    accessible-role: button;
+    accessible-label: root.text;
+    accessible-action-default => { root.clicked(); }
+    animate over { duration: 120ms; }
+    VerticalLayout {
+        alignment: center;
+        spacing: 6px;
+        HorizontalLayout { alignment: center; Icon { source: root.icon; tint: Theme.primary; width: 24px; height: 24px; } }
+        Label { text: root.text; font-size: 12.5px; horizontal-alignment: center; }
+    }
+    area := TouchArea { clicked => { root.clicked(); } }
+}
+
+component MenuRow inherits Rectangle {
+    in property <image> icon;
+    in property <string> text;
+    in property <bool> enabled: true;
+    callback clicked();
+    height: 32px;
+    border-radius: 12px;
+    background: area.has-hover && root.enabled ? #ffffff14 : transparent;
+    opacity: enabled ? 1 : 0.4;
+    accessible-role: button;
+    accessible-label: root.text;
+    accessible-action-default => { root.clicked(); }
+    Icon { source: root.icon; width: 19px; height: 19px; x: 10px; }
+    Label { x: 40px; text: root.text; vertical-alignment: center; }
+    area := TouchArea { enabled: root.enabled; clicked => { root.clicked(); } }
+    @children
+}
+
+export component PanelWindow inherits Window {
+    title: "Bridge";
+    icon: @image-url("../assets/icon-256.png");
+    /// A desktop with no tray (plain GNOME): an ordinary window instead.
+    in property <bool> framed: false;
+    /// See-through space around the pieces, for their shadows.
+    out property <length> margin: root.framed ? 12px : 18px;
+    callback dismiss();
+    /// What's in it changed its height: Rust keeps it by the tray icon.
+    callback resized();
+    out property <float> panel-width: root.width / 1px;
+    out property <float> panel-margin: root.margin / 1px;
+    out property <float> panel-height: content.preferred-height / 1px;
+    /// Where the desktop should blur (KDE).
+    out property <float> phone-card-height: phone-card.height / 1px;
+    out property <float> code-card-height;
+    out property <float> song-card-height;
+    changed panel-height => { root.resized(); }
+    no-frame: !root.framed;
+    always-on-top: !root.framed;
+    background: root.framed ? Theme.background : transparent;
+    default-font-family: Theme.font;
+    width: 320px + 2 * root.margin;
+    height: content.preferred-height;
+
+    forward-focus: keys;
+    keys := FocusScope {
+        key-pressed(e) => {
+            if (e.text == Key.Escape && !root.framed) { root.dismiss(); return accept; }
+            reject
+        }
+        Rectangle {
+            content := VerticalLayout {
+                padding: root.margin;
+                spacing: 9px;
+                alignment: start;
+                phone-card := PhoneCard {}
+                if AppState.code-visible : CodeCard { changed height => { root.code-card-height = self.height / 1px; } init => { root.code-card-height = self.height / 1px; } }
+                if AppState.media-visible : SongCard { changed height => { root.song-card-height = self.height / 1px; } init => { root.song-card-height = self.height / 1px; } }
+                if AppState.paired : HorizontalLayout {
+                    spacing: 9px;
+                    BigButton { icon: @image-url("icons/folder-open.svg"); text: "Files"; clicked => { AppState.open-phone(1); } }
+                    BigButton { icon: @image-url("icons/apps.svg"); text: "Apps"; clicked => { AppState.open-phone(0); } }
+                    BigButton { icon: @image-url("icons/shield-lock.svg"); text: "Auth Codes"; clicked => { AppState.open-phone(2); } }
+                }
+                Piece {
+                    VerticalLayout {
+                        padding: 7px;
+                        if AppState.update-row != "" : MenuRow { icon: @image-url("icons/download.svg"); text: AppState.update-row; clicked => { AppState.open-settings-tab(0); } }
+                        if AppState.phone-update-row != "" : MenuRow { icon: @image-url("icons/smartphone.svg"); text: AppState.phone-update-row; clicked => { AppState.open-settings-tab(0); } }
+                        if AppState.paired : MenuRow {
+                            icon: @image-url("icons/globe.svg"); text: "Anywhere mode"; enabled: AppState.linked;
+                            clicked => { AppState.set-anywhere(!AppState.anywhere); }
+                            Toggle { x: parent.width - self.width - 10px; checked: AppState.anywhere; enabled: AppState.linked; passive: true; }
+                        }
+                        if AppState.paired : MenuRow {
+                            icon: AppState.paused ? @image-url("icons/play.svg") : @image-url("icons/pause-circle.svg");
+                            text: AppState.paused ? "Resume Phone" : "Pause for Banking"; enabled: AppState.linked;
+                            clicked => { AppState.toggle-pause(); }
+                        }
+                        MenuRow { icon: @image-url("icons/settings.svg"); text: "Settings"; clicked => { AppState.open-settings(); } }
+                        MenuRow { icon: @image-url("icons/power.svg"); text: "Quit Bridge"; clicked => { AppState.quit(); } }
+                    }
+                }
+            }
+        }
+    }
+}
+
+export component MadeBy inherits HorizontalLayout {
+    alignment: center;
+    spacing: 5px;
+    Muted { text: "Made by"; font-size: 12px; wrap: no-wrap; }
+    TextLink { text: "Bonevane"; clicked => { AppState.open-link("https://github.com/Bonevane"); } }
+    Muted { text: "·"; font-size: 12px; }
+    TextLink { text: "bonevane.dev"; clicked => { AppState.open-link("https://bonevane.dev"); } }
+}
+
+export component AboutWindow inherits Window {
+    title: "About Bridge";
+    icon: @image-url("../assets/icon-256.png");
+    background: Theme.background;
+    default-font-family: Theme.font;
+    width: 300px;
+    height: 236px;
+    VerticalLayout {
+        padding: 22px;
+        spacing: 4px;
+        alignment: center;
+        HorizontalLayout { alignment: center; Image { source: @image-url("../assets/icon-256.png"); width: 76px; height: 76px; image-rendering: smooth; } }
+        Rectangle { height: 6px; }
+        Label { text: "Bridge"; font-size: 18px; font-weight: 700; horizontal-alignment: center; }
+        Muted { text: "Version " + AppState.version; font-size: 13px; horizontal-alignment: center; }
+        Rectangle { height: 8px; }
+        MadeBy {}
+    }
+}

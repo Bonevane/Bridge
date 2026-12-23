@@ -1,0 +1,271 @@
+// What the windows show and what they can ask for. Rust fills these in
+// (App::refresh and friends) and handles the callbacks.
+
+// One button of an update row: what it says, what it asks for, and whether
+// it's the main one (filled) or not (tonal).
+export struct UpdateButton {
+    label: string,
+    action: string,
+    filled: bool,
+}
+
+// One problem the phone reports, worded by the PC (see maintenance.rs).
+export struct HealthItem {
+    title: string,
+    detail: string,
+    error: bool,
+    action: string,   // "usb", "renew" or "" (fixed on the phone)
+}
+
+// One code: from a text or email (seconds = -1), or from Authenticator
+// (seconds left in its 30-second step; 0 = expired).
+export struct CodeItem {
+    title: string,
+    detail: string,
+    code: string,
+    seconds: int,
+    mail: bool,
+}
+
+export struct FileEntry {
+    name: string,
+    folder: string,    // where it is, in whole-phone results; else empty
+    date: string,
+    size: string,
+    is-dir: bool,
+    picked: bool,
+    has-thumb: bool,
+    thumb: image,
+}
+
+export struct AppEntry {
+    package: string,
+    name: string,
+    has-icon: bool,
+    icon: image,
+}
+
+// The panel: how the phone is doing, what it's playing, and the way to
+// everything else.
+export global AppState {
+    in-out property <string> phone-name: "";
+    in-out property <string> status-word: "";
+    /// Under the name: 0 what works · 1 a hint · 2 busy · 3 a warning · 4 an error.
+    in-out property <int> note-kind: 0;
+    in-out property <string> note: "";
+    /// A link under the note ("Renew"), and another ("2 more").
+    in-out property <string> note-action: "";
+    in-out property <string> note-more: "";
+    callback note-fix();
+    in-out property <bool> notifications-work: false;
+    in-out property <string> clipboard-text: "Clipboard off";
+    in-out property <int> clipboard-state: 0;   // 0 off · 1 one way · 2 both ways
+
+    in-out property <string> primary-text: "Mirror Phone";
+    in-out property <bool> primary-quiet: false;
+    callback primary();
+
+    in-out property <bool> paired: false;
+    in-out property <bool> linked: false;
+    in-out property <bool> anywhere: false;
+    in-out property <bool> paused: false;
+    callback set-anywhere(bool);
+    callback toggle-pause();
+    callback refresh();
+    in-out property <bool> refreshing: false;
+
+    in-out property <int> phone-battery: -1;   // -1: unknown, hidden
+    in-out property <bool> phone-charging: false;
+    in-out property <string> phone-network: "";   // "Wi-Fi", "Mobile", "Offline" or ""
+
+    // The phone's lock screen: its wallpaper and the time.
+    in-out property <bool> has-wallpaper: false;
+    in-out property <image> wallpaper;
+    in-out property <bool> dark-clock: false;
+    in-out property <string> hours: "";
+    in-out property <string> minutes: "";
+
+    // Now Playing on the phone (hidden when nothing is).
+    in-out property <bool> media-visible: false;
+    in-out property <string> media-title: "";
+    in-out property <string> media-artist: "";
+    in-out property <string> media-app: "";
+    in-out property <image> media-art;
+    in-out property <image> media-glow;   // the cover, blurred, behind the card
+    in-out property <bool> media-has-art: false;
+    in-out property <bool> media-playing: false;
+    in-out property <float> media-position: 0;   // 0..1
+    in-out property <string> media-elapsed: "";
+    in-out property <string> media-length: "";
+    callback media(string);
+    callback seek(float);
+
+    // The newest sign-in code from a text or email, while it's fresh.
+    in-out property <bool> code-visible: false;
+    in-out property <string> code-from: "";
+    in-out property <string> code-text: "";
+    in-out property <bool> code-mail: false;
+    in-out property <bool> code-copied: false;
+    callback copy-code();
+
+    // Update rows ("" hides them); they open Settings.
+    in-out property <string> update-row;
+    in-out property <string> phone-update-row;
+
+    /// The phone window: 0 Apps · 1 Files · 2 Auth Codes.
+    callback open-phone(int);
+    callback open-settings();
+    callback open-settings-tab(int);
+    callback quit();
+
+    in-out property <string> version: "";
+    callback open-link(string);
+}
+
+// The panel's frosted glass (glass.rs).
+export global GlassState {
+    /// 0 none (solid cards) · 1 a blurred picture of the screen behind · 2 the desktop blurs, we only tint.
+    in-out property <int> kind: 0;
+    in-out property <image> picture;
+    /// Where that picture is, seen from the panel's own corner.
+    in-out property <length> x;
+    in-out property <length> y;
+    in-out property <length> width;
+    in-out property <length> height;
+}
+
+export global SettingsState {
+    in-out property <bool> launch-at-login;
+    in-out property <bool> use-bluetooth;
+    in-out property <bool> mirror-notifications;
+    in-out property <bool> sync-clipboard;
+    in-out property <bool> keep-ready;
+    in-out property <int> max-size-index;
+    in-out property <int> bitrate-index;
+    in-out property <bool> turn-screen-off;
+    in-out property <bool> mute-phone;
+    in-out property <bool> sync-dismiss;
+
+    in-out property <bool> paired: false;
+    in-out property <string> pair-note: "";     // how pasting a ticket went
+    in-out property <string> usb-status: "";
+    in-out property <bool> usb-busy: false;
+    in-out property <bool> usb-failed: false;
+    in-out property <bool> usb-done: false;
+    /// Whether there's a tray icon to live in.
+    in-out property <bool> tray: true;
+
+    // Which tab is showing: 0 General · 1 Phone · 2 Mirroring · 3 Sync.
+    in-out property <int> tab: 0;
+
+    // Updates: this PC's, and the phone app's (see maintenance.rs).
+    // progress: 0..1 shows a bar, -1 hides it, -2 shows "working".
+    in-out property <bool> auto-update: true;
+    in-out property <string> upd-title;
+    in-out property <string> upd-detail;
+    in-out property <string> upd-note;       // beside the button: "Up to date"
+    in-out property <string> upd-notes;      // what's new
+    in-out property <float> upd-progress: -1;
+    in-out property <[UpdateButton]> upd-buttons;
+    in-out property <string> phone-upd-title;
+    in-out property <string> phone-upd-detail;
+    in-out property <string> phone-upd-note;
+    in-out property <float> phone-upd-progress: -1;
+    in-out property <[UpdateButton]> phone-upd-buttons;
+    callback upd-action(string);
+    callback phone-upd-action(string);
+    callback auto-update-changed(bool);
+
+    // The phone's health.
+    in-out property <bool> health-linked;
+    in-out property <[HealthItem]> health;
+    in-out property <string> key-status;
+    in-out property <bool> key-renewing;
+    in-out property <string> codes-shared: "–";      // "On", "Off", "–"
+    in-out property <string> apps-while-locked: "–";
+    callback health-action(string);
+    callback renew-key();
+
+    callback changed();
+    callback copy-ticket();
+    callback paste-ticket();
+    callback open-setup();
+    callback set-up-over-usb();
+    callback unpair();
+    callback open-log();
+}
+
+// The phone window's three lists.
+export global PhoneState {
+    in-out property <int> section: 1;   // 0 Apps · 1 Files · 2 Auth Codes
+    callback section-changed(int);
+}
+
+export global FilesState {
+    /// The folder path as clickable steps: "Phone", "DCIM", "Camera".
+    in-out property <[string]> crumbs: [];
+    in-out property <string> filter: "";
+    in-out property <bool> at-top: true;
+    in-out property <[FileEntry]> entries: [];
+    in-out property <string> status: "";
+    in-out property <bool> loading: false;
+    in-out property <bool> searching: false;
+    /// Files are being held over the window.
+    in-out property <bool> dropping: false;
+    /// Transfer progress, 0 to 1; below 0 hides the bar.
+    in-out property <float> progress: -1;
+    /// 0 this folder · 1 the whole phone.
+    in-out property <int> scope: 0;
+    /// 0 name · 1 date · 2 size · 3 kind; descending; folders on top.
+    in-out property <int> sort-key: 0;
+    in-out property <bool> sort-desc: false;
+    in-out property <bool> folders-first: true;
+    /// The name of the folder downloads go to.
+    in-out property <string> save-to: "Downloads";
+    /// How many are ticked.
+    in-out property <int> picked: 0;
+    /// Which rows are on screen, so only those get previews.
+    in-out property <int> first-row: 0;
+    in-out property <int> rows-on-screen: 0;
+
+    callback open(int);
+    callback crumb(int);
+    callback filter-changed(string);
+    /// Return in the search box: with "Whole phone", that's when it searches.
+    callback search();
+    callback scope-changed(int);
+    callback sort-changed();
+    callback up();
+    callback refresh();
+    callback open-downloads();
+    callback choose-folder();
+    callback cancel-transfer();
+    callback pick(int);
+    callback pick-all(bool);
+    callback fetch-picked();
+}
+
+export global CodesState {
+    in-out property <[CodeItem]> recent: [];
+    in-out property <string> recent-empty: "";
+    in-out property <[CodeItem]> accounts: [];
+    /// Shown instead of the accounts: "Reading Authenticator…" or why not.
+    in-out property <string> auth-note: "";
+    in-out property <bool> loading: false;
+    in-out property <bool> can-retry: false;
+    in-out property <string> search: "";
+    in-out property <string> copied: "";
+    callback copy(string);
+    callback retry();
+    callback search-changed(string);
+}
+
+export global AppsState {
+    in-out property <[AppEntry]> apps: [];
+    in-out property <string> search: "";
+    in-out property <string> status: "";
+    /// What went wrong. Its own box, so that loading the list can't wipe it.
+    in-out property <string> problem: "";
+    callback open(string);
+    callback search-changed();
+}

@@ -1,6 +1,6 @@
 //! Encoders for scrcpy's control messages (client → server), matching
 //! server/src/main/java/com/genymobile/scrcpy/control/ControlMessageReader.java
-//! in scrcpy 4.1. Everything is big-endian. Port of ScrcpyProtocol.swift.
+//! in scrcpy 5.2. Everything is big-endian. Port of ScrcpyProtocol.swift.
 
 pub const INJECT_KEYCODE: u8 = 0;
 pub const INJECT_TEXT: u8 = 1;
@@ -83,11 +83,11 @@ pub fn text(s: &str) -> Vec<u8> {
     m
 }
 
-/// Push text to the phone's clipboard (paste=false: set only, don't auto-paste).
-pub fn clipboard(text: &str) -> Vec<u8> {
+/// Push text to the phone's clipboard; with `paste`, the phone then presses Paste.
+pub fn clipboard(text: &str, paste: bool) -> Vec<u8> {
     let mut m = vec![SET_CLIPBOARD];
     m.extend(0u64.to_be_bytes()); // sequence
-    m.push(0);
+    m.push(paste as u8);
     m.extend((text.len() as u32).to_be_bytes());
     m.extend(text.as_bytes());
     m
@@ -106,6 +106,14 @@ pub fn display_power(on: bool) -> Vec<u8> {
     vec![SET_DISPLAY_POWER, if on { 1 } else { 0 }]
 }
 
+/// Opens an app on the stream's own screen (scrcpy START_APP: a length byte and the package).
+pub fn start_app(package: &str) -> Vec<u8> {
+    let name = &package.as_bytes()[..package.len().min(255)];
+    let mut m = vec![16, name.len() as u8];
+    m.extend(name);
+    m
+}
+
 pub fn simple(kind: u8) -> Vec<u8> {
     vec![kind]
 }
@@ -122,6 +130,7 @@ pub mod android_key {
     pub const HOME: i32 = 3;
     pub const APP_SWITCH: i32 = 187;
     pub const POWER: i32 = 26;
+    pub const PASTE: i32 = 279;
     pub const ENTER: i32 = 66;
     pub const DEL: i32 = 67;
     pub const FORWARD_DEL: i32 = 112;
@@ -164,6 +173,14 @@ mod tests {
         assert_eq!(&m[..2], &[INJECT_TOUCH, ACTION_DOWN]);
         assert_eq!(&m[2..10], &(-2i64).to_be_bytes());
         assert_eq!(&m[10..14], &10i32.to_be_bytes());
+    }
+
+    #[test]
+    fn app_and_paste_layout() {
+        assert_eq!(start_app("a.b"), vec![16, 3, b'a', b'.', b'b']);
+        let m = clipboard("hi", true);
+        assert_eq!(m[9], 1);
+        assert_eq!(&m[10..], &[0, 0, 0, 2, b'h', b'i']);
     }
 
     #[test]

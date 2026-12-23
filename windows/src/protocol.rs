@@ -29,6 +29,10 @@ pub enum Kind {
     /// Authenticator codes, answering "codes": "ok <phone ms>" then
     /// "account\tcode" lines, or "err <why>" (Codes.kt).
     Codes = 11,
+    /// Files shared to Bridge on the phone are waiting: "<count>\t<bytes>\t<first name>".
+    Shared = 12,
+    /// The phone's wallpaper, answering "wallpaper": "<id>\t<#rrggbb>\t<base64 JPEG or nothing>" (LockPicture.kt).
+    Wallpaper = 13,
 }
 
 impl Kind {
@@ -45,6 +49,8 @@ impl Kind {
             9 => Kind::Media,
             10 => Kind::Art,
             11 => Kind::Codes,
+            12 => Kind::Shared,
+            13 => Kind::Wallpaper,
             _ => return None,
         })
     }

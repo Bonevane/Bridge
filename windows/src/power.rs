@@ -46,3 +46,23 @@ pub fn watch(events: Sender<Event>) {
         crate::log!("bluetooth", "couldn't watch for sleep (the link stays up while the PC sleeps): {e}");
     }
 }
+
+/// Whether this PC is locked. (Not by asking for the input desktop: that also
+/// fails while a "Do you want to allow this app…" prompt is up.)
+pub fn locked() -> bool {
+    use windows::Win32::System::RemoteDesktop::{
+        WTSFreeMemory, WTSQuerySessionInformationW, WTSSessionInfoEx, WTSINFOEXW, WTS_CURRENT_SERVER_HANDLE, WTS_CURRENT_SESSION,
+    };
+    const LOCKED: i32 = 0; // WTS_SESSIONSTATE_LOCK
+    unsafe {
+        let mut data = windows::core::PWSTR::null();
+        let mut len = 0u32;
+        if WTSQuerySessionInformationW(WTS_CURRENT_SERVER_HANDLE, WTS_CURRENT_SESSION, WTSSessionInfoEx, &mut data, &mut len).is_err() || data.is_null() {
+            return false;
+        }
+        let info = &*(data.0 as *const WTSINFOEXW);
+        let locked = len as usize >= std::mem::size_of::<WTSINFOEXW>() && info.Level == 1 && info.Data.WTSInfoExLevel1.SessionFlags == LOCKED;
+        WTSFreeMemory(data.0 as *mut _);
+        locked
+    }
+}

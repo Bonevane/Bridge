@@ -1,0 +1,238 @@
+// Settings (four tabs, like the Mac's) and the first setup.
+import { ScrollView } from "std-widgets.slint";
+import { Theme, Icon, Label, Muted, Card, PillButton, Row, SwitchRow, Dropdown, Segmented, LinearProgress, BusyBar, Spinner } from "theme.slint";
+import { AppState, SettingsState, UpdateButton, HealthItem } from "state.slint";
+import { MadeBy } from "panel.slint";
+
+// One update (this PC's or the phone's): its version, what's happening, and
+// the buttons that apply right now.
+component UpdateRow inherits VerticalLayout {
+    in property <string> title;
+    in property <string> detail;
+    in property <string> note;
+    in property <string> notes;
+    in property <bool> first;
+    in property <float> progress: -1;
+    in property <[UpdateButton]> buttons;
+    callback action(string);
+    property <bool> open: false;
+    Row {
+        title: root.title; detail: root.detail; first: root.first;
+        HorizontalLayout {
+            spacing: 8px;
+            if root.note != "" : Muted { text: root.note; font-size: 13px; wrap: no-wrap; vertical-alignment: center; }
+            for b in root.buttons : PillButton { text: b.label; kind: b.filled ? "filled" : "tonal"; clicked => { root.action(b.action); } }
+        }
+    }
+    if root.progress >= 0 || root.progress < -1.5 : HorizontalLayout {
+        padding-left: 14px; padding-right: 14px; padding-bottom: 12px;
+        if root.progress >= 0 : LinearProgress { value: root.progress; }
+        if root.progress < -1.5 : BusyBar {}
+    }
+    if root.notes != "" : VerticalLayout {
+        padding-left: 14px; padding-right: 14px; padding-bottom: 12px;
+        spacing: 6px;
+        Text {
+            text: root.open ? "Hide what's new" : "What's new";
+            color: Theme.primary; font-family: Theme.font; font-size: 12px; font-weight: 600;
+            TouchArea { mouse-cursor: MouseCursor.pointer; clicked => { root.open = !root.open; } }
+        }
+        if root.open : ScrollView {
+            height: 150px;
+            content-width: self.visible-width;
+            Muted { text: root.notes; font-size: 12px; width: parent.visible-width - 14px; }
+        }
+    }
+}
+
+component GeneralTab inherits VerticalLayout {
+    spacing: 10px;
+    Card {
+        SwitchRow { first: true; title: "Open at login"; detail: SettingsState.tray ? "Bridge lives in the tray" : "Bridge runs in the background"; checked <=> SettingsState.launch-at-login; toggled => { SettingsState.changed(); } }
+    }
+    Card {
+        UpdateRow {
+            first: true;
+            title: SettingsState.upd-title; detail: SettingsState.upd-detail; note: SettingsState.upd-note; notes: SettingsState.upd-notes;
+            progress: SettingsState.upd-progress; buttons: SettingsState.upd-buttons;
+            action(a) => { SettingsState.upd-action(a); }
+        }
+        UpdateRow {
+            title: SettingsState.phone-upd-title; detail: SettingsState.phone-upd-detail; note: SettingsState.phone-upd-note;
+            progress: SettingsState.phone-upd-progress; buttons: SettingsState.phone-upd-buttons;
+            action(a) => { SettingsState.phone-upd-action(a); }
+        }
+        SwitchRow { title: "Check for updates daily"; detail: "Nothing installs until you click"; checked <=> SettingsState.auto-update; toggled => { SettingsState.auto-update-changed(self.checked); } }
+    }
+    Card { Row { first: true; title: "Activity log"; PillButton { text: "Open"; clicked => { SettingsState.open-log(); } } } }
+    MadeBy {}
+}
+
+component PhoneTab inherits VerticalLayout {
+    spacing: 10px;
+    if SettingsState.paired : Card {
+        Row {
+            first: true;
+            title: AppState.phone-name; detail: AppState.status-word;
+            if SettingsState.health-linked && SettingsState.health.length == 0 : Text { text: "Everything works"; color: Theme.good; font-family: Theme.font; font-size: 13px; vertical-alignment: center; }
+        }
+        for item in SettingsState.health : Row {
+            icon: @image-url("icons/warning.svg"); icon-tint: item.error ? Theme.bad : Theme.warn;
+            title: item.title; detail: item.detail;
+            if item.action == "usb" : PillButton { text: "Set Up"; clicked => { SettingsState.health-action("usb"); } }
+        }
+        if SettingsState.health-linked : Row {
+            title: "Bridge's permission"; detail: SettingsState.key-status;
+            PillButton { text: "Renew Now"; enabled: !SettingsState.key-renewing; clicked => { SettingsState.renew-key(); } }
+        }
+    }
+    Card {
+        SwitchRow { first: true; title: "Keep ready between sessions"; detail: SettingsState.keep-ready ? "Connect any time, even on mobile data" : "USB debugging goes off after each session"; checked <=> SettingsState.keep-ready; toggled => { SettingsState.changed(); } }
+        SwitchRow { title: "Use Bluetooth when nearby"; detail: "Costs the phone almost nothing"; checked <=> SettingsState.use-bluetooth; toggled => { SettingsState.changed(); } }
+    }
+    Card {
+        if SettingsState.paired : Row { first: true; title: "Ticket"; detail: "Works like a password, so keep it private"; PillButton { text: "Copy"; clicked => { SettingsState.copy-ticket(); } } }
+        Row {
+            first: !SettingsState.paired;
+            title: SettingsState.paired ? "Pair again" : "Pair"; detail: SettingsState.pair-note;
+            HorizontalLayout {
+                spacing: 8px;
+                PillButton { text: "Paste Ticket"; clicked => { SettingsState.paste-ticket(); } }
+                PillButton { text: "Set Up Over USB"; kind: SettingsState.paired ? "tonal" : "filled"; clicked => { SettingsState.open-setup(); } }
+            }
+        }
+        if SettingsState.paired : Row { title: "Unpair"; detail: "This PC forgets the phone"; PillButton { text: "Unpair"; clicked => { SettingsState.unpair(); } } }
+    }
+}
+
+component MirroringTab inherits VerticalLayout {
+    spacing: 10px;
+    Card {
+        Row { first: true; title: "Resolution"; Dropdown { items: ["720 px", "1024 px", "1280 px", "1600 px", "Full size"]; current <=> SettingsState.max-size-index; changed => { SettingsState.changed(); } } }
+        Row { title: "Bitrate"; detail: "Drops by itself on a slow connection"; Dropdown { items: ["1 Mbps", "2 Mbps", "4 Mbps", "8 Mbps", "12 Mbps", "16 Mbps"]; current <=> SettingsState.bitrate-index; changed => { SettingsState.changed(); } } }
+    }
+    Card {
+        SwitchRow { first: true; title: "Turn the phone's screen off"; checked <=> SettingsState.turn-screen-off; toggled => { SettingsState.changed(); } }
+        SwitchRow { title: "Mute the phone"; detail: "Alarms and calls still ring on it"; checked <=> SettingsState.mute-phone; toggled => { SettingsState.changed(); } }
+    }
+}
+
+component SyncTab inherits VerticalLayout {
+    spacing: 10px;
+    Card {
+        SwitchRow { first: true; title: "Notifications"; detail: "Over Bluetooth while the phone is nearby"; checked <=> SettingsState.mirror-notifications; toggled => { SettingsState.changed(); } }
+        SwitchRow { title: "Clear on both sides"; enabled: SettingsState.mirror-notifications; checked <=> SettingsState.sync-dismiss; toggled => { SettingsState.changed(); } }
+    }
+    Card { SwitchRow { first: true; title: "Clipboard"; detail: "Over Bluetooth, or while mirroring"; checked <=> SettingsState.sync-clipboard; toggled => { SettingsState.changed(); } } }
+    Card {
+        Row { first: true; title: "Auth codes"; detail: "From texts, email and Authenticator"; Muted { text: SettingsState.codes-shared; font-size: 13px; vertical-alignment: center; } }
+        Row { title: "Open apps while locked"; detail: "Without the PIN"; Muted { text: SettingsState.apps-while-locked; font-size: 13px; vertical-alignment: center; } }
+    }
+    Muted { text: "These two are switched on from the phone."; font-size: 12px; horizontal-alignment: center; }
+}
+
+export component SettingsWindow inherits Window {
+    title: "Bridge Settings";
+    icon: @image-url("../assets/icon-256.png");
+    background: Theme.background;
+    default-font-family: Theme.font;
+    width: 500px;
+    height: content.preferred-height;
+    content := VerticalLayout {
+        width: 100%;
+        alignment: start;
+        padding: 14px;
+        padding-top: 10px;
+        spacing: 12px;
+        Segmented { items: ["General", "Phone", "Mirroring", "Sync"]; current <=> SettingsState.tab; }
+        if SettingsState.tab == 0 : GeneralTab {}
+        if SettingsState.tab == 1 : PhoneTab {}
+        if SettingsState.tab == 2 : MirroringTab {}
+        if SettingsState.tab == 3 : SyncTab {}
+    }
+}
+
+component Step inherits Rectangle {
+    in property <int> number;
+    in property <string> title;
+    in property <string> detail;
+    in property <bool> done;
+    in property <string> link;
+    callback clicked();
+    height: 52px;
+    Rectangle {
+        x: 0; width: 26px; height: 26px; border-radius: 13px;
+        background: root.done ? Theme.good : Theme.primary-container;
+        if root.done : Icon { source: @image-url("icons/tick.svg"); tint: Theme.background; width: 18px; height: 18px; }
+        if !root.done : Text { text: root.number; color: Theme.on-primary-container; font-family: Theme.font; font-size: 13px; font-weight: 700; horizontal-alignment: center; vertical-alignment: center; }
+    }
+    VerticalLayout {
+        x: 40px; width: parent.width - 40px;
+        alignment: center;
+        Label { text: root.title; font-size: 14.5px; font-weight: 600; }
+        if root.link == "" : Muted { text: root.detail; font-size: 12.5px; }
+        if root.link != "" : Text {
+            text: root.link; color: Theme.primary; font-family: Theme.font; font-size: 12.5px; font-weight: 600;
+            TouchArea { mouse-cursor: MouseCursor.pointer; clicked => { root.clicked(); } }
+        }
+    }
+}
+
+// The first setup: over a cable once, or with a ticket copied from the phone.
+export component SetupWindow inherits Window {
+    title: "Set Up Your Phone";
+    icon: @image-url("../assets/icon-256.png");
+    background: Theme.background;
+    default-font-family: Theme.font;
+    width: 440px;
+    height: content.preferred-height;
+    callback finished();
+    property <bool> ticket: false;
+    content := VerticalLayout {
+        width: 100%;
+        alignment: start;
+        padding: 26px;
+        padding-top: 18px;
+        spacing: 14px;
+        VerticalLayout {
+            spacing: 2px;
+            Label { text: SettingsState.usb-done ? "All Set" : "Set Up Your Phone"; font-size: 24px; font-weight: 700; }
+            Muted { text: SettingsState.usb-done ? "Unplug it whenever you like." : root.ticket ? "Without a cable." : "You only need the cable this once."; font-size: 13.5px; }
+        }
+        if !root.ticket || SettingsState.usb-done : VerticalLayout {
+            Step { number: 1; done: SettingsState.usb-done; title: "Install Bridge on the phone"; link: SettingsState.usb-done ? "" : "Download it from GitHub"; detail: "Installed"; clicked => { AppState.open-link("https://github.com/Bonevane/Bridge/releases/latest"); } }
+            Step { number: 2; done: SettingsState.usb-done; title: "Turn on USB debugging"; detail: "In the phone's Developer options"; }
+            Step { number: 3; done: SettingsState.usb-done; title: "Plug it in and click Set Up"; detail: "The cable is only for this"; }
+            Step { number: 4; done: SettingsState.usb-done; title: "Tap Allow when Android asks"; detail: "Tick “Always allow from this computer” too"; }
+        }
+        if root.ticket && !SettingsState.usb-done : Card {
+            VerticalLayout {
+                padding: 16px;
+                spacing: 4px;
+                Label { text: "In Bridge on the phone, tap Add a computer, then copy the ticket and get it to this PC."; font-size: 13.5px; wrap: word-wrap; }
+                Muted { text: "It works like a password, so send it privately."; font-size: 12.5px; }
+            }
+        }
+        if !SettingsState.usb-done && ((SettingsState.usb-status != "" && !root.ticket) || (SettingsState.pair-note != "" && root.ticket)) : HorizontalLayout {
+            spacing: 9px;
+            VerticalLayout {
+                alignment: start;
+                if SettingsState.usb-busy : Spinner {}
+                if !SettingsState.usb-busy : Icon { source: @image-url("icons/warning.svg"); tint: Theme.warn; width: 17px; height: 17px; }
+            }
+            Muted { text: root.ticket ? SettingsState.pair-note : SettingsState.usb-status; font-size: 13px; color: Theme.on-surface; horizontal-stretch: 1; }
+        }
+        HorizontalLayout {
+            spacing: 8px;
+            if !SettingsState.usb-done : PillButton { text: root.ticket ? "Use the Cable" : "Use a Ticket"; kind: "plain"; enabled: !SettingsState.usb-busy; clicked => { root.ticket = !root.ticket; } }
+            Rectangle { horizontal-stretch: 1; }
+            if SettingsState.usb-done : PillButton { text: "Done"; kind: "filled"; min-width: 96px; clicked => { root.finished(); } }
+            if !SettingsState.usb-done && root.ticket : PillButton { text: "Paste Ticket"; kind: "filled"; clicked => { SettingsState.paste-ticket(); } }
+            if !SettingsState.usb-done && !root.ticket : PillButton {
+                text: SettingsState.usb-busy ? "Setting Up…" : SettingsState.usb-failed ? "Try Again" : "Set Up"; kind: "filled"; min-width: 96px;
+                enabled: !SettingsState.usb-busy;
+                clicked => { SettingsState.set-up-over-usb(); }
+            }
+        }
+    }
+}

@@ -80,6 +80,12 @@ fn listen(proxy: &Proxy<'static>) -> zbus::Result<()> {
         for message in invoked {
             // Every app's clicks arrive here, so the id has to be one of ours.
             let Ok((server_id, action)) = message.body().deserialize::<(u32, String)>() else { continue };
+            if action == "open" {
+                if let Some(id) = phone_id(server_id) {
+                    send(Event::ToastOpen(id));
+                }
+                continue;
+            }
             if action != "copy" {
                 continue;
             }
@@ -127,7 +133,7 @@ fn escape(s: &str) -> String {
     s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;")
 }
 
-fn deliver(app: &str, summary: &str, body: &str, icon: &str, replaces: u32, reply: bool, copy: bool) -> Option<u32> {
+fn deliver(app: &str, summary: &str, body: &str, icon: &str, replaces: u32, reply: bool, copy: bool, open: bool) -> Option<u32> {
     let bus = bus()?;
     let mut hints: HashMap<&str, Value> = HashMap::new();
     hints.insert("desktop-entry", Value::from("bridge"));
@@ -139,6 +145,9 @@ fn deliver(app: &str, summary: &str, body: &str, icon: &str, replaces: u32, repl
     if copy {
         actions.extend(["copy", "Copy code"]);
     }
+    if open {
+        actions.extend(["open", "Open on phone"]);
+    }
     let timeout = -1i32; // the desktop's own default
     let sent = bus.proxy.call("Notify", &(app, replaces, icon, summary, escape(body), actions, hints, timeout));
     sent.map_err(|e| crate::log!("notify", "notification failed: {e}")).ok()
@@ -146,7 +155,7 @@ fn deliver(app: &str, summary: &str, body: &str, icon: &str, replaces: u32, repl
 
 /// A plain notification from Bridge itself (file done, pairing…).
 pub fn show(app: &str, title: &str, body: &str) {
-    deliver(app, title, body, "bridge", 0, false, false);
+    deliver(app, title, body, "bridge", 0, false, false, false);
 }
 
 /// One phone notification. With `id`, the same id replaces it (a chat's next
@@ -160,7 +169,7 @@ pub fn show_phone(n: &crate::protocol::PhoneNotification, events: Sender<Event>)
         .unwrap_or_else(|| "bridge".into());
     let summary = if n.title.is_empty() { &n.app } else { &n.title };
     let replaces = SHOWN.lock().unwrap().as_ref().and_then(|m| m.get(&n.id)).map(|s| s.server_id).unwrap_or(0);
-    let Some(server_id) = deliver(&n.app, summary, &n.body, &icon, replaces, n.replyable && n.id != 0, !n.code.is_empty() && n.id != 0) else { return };
+    let Some(server_id) = deliver(&n.app, summary, &n.body, &icon, replaces, n.replyable && n.id != 0, !n.code.is_empty() && n.id != 0, n.id != 0) else { return };
     if n.id == 0 {
         return;
     }

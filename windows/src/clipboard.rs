@@ -3,7 +3,10 @@
 //! and needs no window to receive messages on. Linux has no such number, so
 //! there the text itself is compared.
 
-use arboard::Clipboard;
+use anyhow::{anyhow, bail, Context, Result};
+use arboard::{Clipboard, ImageData};
+
+use crate::event::Picture;
 
 pub struct Watcher {
     #[cfg(windows)]
@@ -51,6 +54,14 @@ impl Watcher {
         }
         self.last_seq = sequence();
     }
+
+    /// A picture from the phone.
+    pub fn set_picture(&mut self, p: Picture) {
+        if let Ok(mut c) = Clipboard::new() {
+            let _ = c.set_image(ImageData { width: p.width as usize, height: p.height as usize, bytes: p.rgba.into() });
+        }
+        self.last_seq = sequence();
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -77,6 +88,105 @@ impl Watcher {
         self.last_synced = Some(text.to_string());
         if let Some(c) = self.clipboard.as_mut() {
             let _ = c.set_text(text);
+        }
+    }
+    /// A picture from the phone.
+    pub fn set_picture(&mut self, p: Picture) {
+        if let Some(c) = self.clipboard.as_mut() {
+            let _ = c.set_image(ImageData { width: p.width as usize, height: p.height as usize, bytes: p.rgba.into() });
+        }
+    }
+}
+
+/// PNG or JPEG bytes → pixels.
+pub fn decode_picture(bytes: &[u8]) -> Result<Picture> {
+    let rgba = image::load_from_memory(bytes)?.into_rgba8();
+    let (width, height) = rgba.dimensions();
+    Ok(Picture { width, height, rgba: rgba.into_raw() })
+}
+
+/// The picture on this computer's clipboard, made ready to paste: its type and
+/// bytes, at most 2560 px and small enough not to take minutes.
+fn copied_picture() -> Result<(&'static str, Vec<u8>)> {
+    let copied = Clipboard::new()?.get_image().map_err(|_| anyhow!("there's no picture on the clipboard"))?;
+    let (w, h) = (copied.width as u32, copied.height as u32);
+    let buffer = image::RgbaImage::from_raw(w, h, copied.bytes.into_owned()).context("the picture is damaged")?;
+    let mut picture = image::DynamicImage::ImageRgba8(buffer);
+    if w.max(h) > 2560 {
+        picture = picture.resize(2560, 2560, image::imageops::FilterType::Triangle);
+    }
+    let mut png = std::io::Cursor::new(Vec::new());
+    picture.write_to(&mut png, image::ImageFormat::Png)?;
+    // Screenshots of text are sharper, and often smaller, as PNG.
+    if png.get_ref().len() < 600_000 {
+        return Ok(("image/png", png.into_inner()));
+    }
+    let mut jpeg = Vec::new();
+    image::codecs::jpeg::JpegEncoder::new_with_quality(&mut jpeg, 85).encode_image(&picture.to_rgb8())?;
+    Ok(("image/jpeg", jpeg))
+}
+
+/// Puts this computer's copied picture on the phone's clipboard. Blocking.
+pub fn send_picture(secret: &str) -> Result<()> {
+    let (mime, bytes) = copied_picture()?;
+    let mut s = crate::tunnel::Stream::open(secret, std::time::Duration::from_secs(60))?;
+    s.write_all(format!("IMGS {} {mime}\n", bytes.len()).as_bytes())?;
+    for chunk in bytes.chunks(64 * 1024) {
+        s.write_all(chunk)?;
+    }
+    let reply = s.read_line()?;
+    s.close();
+    match reply {
+        r if r.starts_with("OK") => Ok(()),
+        r if r.contains("unknown") => bail!("update Bridge on the phone first"),
+        r => bail!("phone: {r}"),
+    }
+}
+
+/// Pictures copied on the phone, for as long as this lives. scrcpy's clipboard
+/// carries only text, so they have a stream of their own (IMGR).
+pub struct PhonePictures {
+    stream: std::sync::Arc<std::sync::Mutex<(bool, Option<crate::tunnel::Stream>)>>,
+}
+
+impl PhonePictures {
+    pub fn start(secret: String, events: std::sync::mpsc::Sender<crate::event::Event>) -> Self {
+        let stream = std::sync::Arc::new(std::sync::Mutex::new((false, None)));
+        let shared = stream.clone();
+        std::thread::spawn(move || {
+            let _ = (|| -> Result<()> {
+                let mut s = crate::tunnel::Stream::open(&secret, std::time::Duration::from_secs(30))?;
+                {
+                    let mut slot = shared.lock().unwrap();
+                    if slot.0 {
+                        return Ok(()); // stopped meanwhile
+                    }
+                    slot.1 = Some(s.try_clone_for_read()?);
+                }
+                s.write_all(b"IMGR\n")?;
+                if !s.read_line()?.starts_with("OK") {
+                    return Ok(()); // an older phone app
+                }
+                s.wait_forever(); // pictures are rare
+                loop {
+                    let head = s.read_line()?;
+                    let size: usize = head.split(' ').next().and_then(|n| n.parse().ok()).filter(|n| (1..40_000_000).contains(n)).context("bad size")?;
+                    let mut bytes = vec![0u8; size];
+                    s.read_exact(&mut bytes)?;
+                    events.send(crate::event::Event::PhonePicture(bytes))?;
+                }
+            })();
+        });
+        PhonePictures { stream }
+    }
+}
+
+impl Drop for PhonePictures {
+    fn drop(&mut self) {
+        let mut slot = self.stream.lock().unwrap();
+        slot.0 = true;
+        if let Some(s) = slot.1.take() {
+            s.close();
         }
     }
 }

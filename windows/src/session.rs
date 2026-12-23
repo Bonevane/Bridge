@@ -17,6 +17,24 @@ use std::time::{Duration, Instant};
 /// restart (about 10 s with no picture and no input) only made it worse.
 static LAST_TRANSFER_MS: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(0);
 
+/// When a transfer last moved data (ms since the epoch).
+pub fn last_transfer_ms() -> i64 {
+    LAST_TRANSFER_MS.load(Ordering::Relaxed)
+}
+
+/// When any phone window last got a picture. It proves the phone is there even
+/// if the video fills a slow link so well that the watchdog's question is late.
+static LAST_FRAME_MS: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(0);
+
+pub fn ms_since_last_frame() -> i64 {
+    chrono::Utc::now().timestamp_millis() - LAST_FRAME_MS.load(Ordering::Relaxed)
+}
+
+/// What the video last had to slow down to (bits a second), and when (ms).
+/// The next session starts there instead of finding out about the same slow
+/// link all over again; it steps up by itself when the link allows.
+static SLOWED_TO: Mutex<(i64, i64)> = Mutex::new((0, 0));
+
 pub fn note_transfer() {
     LAST_TRANSFER_MS.store(chrono::Utc::now().timestamp_millis(), Ordering::Relaxed);
 }
@@ -72,8 +90,16 @@ struct Shared {
     events: Sender<SessionEvent>,
     secret: String,
     base_options: String,
+    /// The app this shows, on a screen of its own. None: the phone's screen.
+    app: Option<String>,
+    /// Handles on the video and sound streams, to end reads that are waiting.
+    media: Mutex<Vec<Stream>>,
     target_bitrate: i64,
     level: Mutex<i32>,
+    /// How long a lower level must run clean before a step up is tried, and
+    /// when the last one was. Every try restarts the stream, so a link that
+    /// can't keep up isn't tried every 30 s: a failed try doubles the wait.
+    step_up: Mutex<(u64, Option<Instant>)>,
     video_size: Mutex<(u16, u16)>,
     /// One "couldn't send input" line per session, not one per mouse move.
     send_failed_logged: AtomicBool,
@@ -85,7 +111,8 @@ pub struct Session {
 
 impl Session {
     /// Opens the streams; `options` are scrcpy server options (video_bit_rate managed here).
-    pub fn start(secret: &str, options: &str, events: Sender<SessionEvent>, frames: FrameSink) -> Result<Session> {
+    /// Blocks for a few round trips: not for the UI thread.
+    pub fn start(secret: &str, options: &str, app: Option<String>, events: Sender<SessionEvent>, frames: FrameSink) -> Result<Session> {
         let base: Vec<&str> = options.split(' ').filter(|o| !o.starts_with("video_bit_rate=")).collect();
         let target = options
             .split(' ')
@@ -101,16 +128,20 @@ impl Session {
             secret: secret.to_string(),
             base_options: base.join(" "),
             target_bitrate: target,
-            level: Mutex::new(0),
+            app,
+            media: Mutex::new(Vec::new()),
+            level: Mutex::new(starting_level(target)),
+            step_up: Mutex::new((30, None)),
             video_size: Mutex::new((0, 0)),
             send_failed_logged: AtomicBool::new(false),
         });
-        open(&shared)?;
+        // A half-opened session must not leave the phone filming for nobody.
+        if let Err(e) = open(&shared) {
+            shared.stopped.store(true, Ordering::SeqCst);
+            close_streams(&shared);
+            return Err(e);
+        }
         Ok(Session { shared })
-    }
-
-    pub fn video_size(&self) -> (u16, u16) {
-        *self.shared.video_size.lock().unwrap()
     }
 
     /// Sends one control message; drops it if the control stream is gone.
@@ -133,15 +164,35 @@ impl Session {
     pub fn stop(&self) {
         self.shared.stopped.store(true, Ordering::SeqCst);
         VIDEO_BACKLOG_MS.store(0, Ordering::Relaxed);
-        if let Some(c) = self.shared.control.lock().unwrap().take() {
-            c.close();
-        }
+        close_streams(&self.shared);
     }
+}
+
+fn close_streams(shared: &Shared) {
+    if let Some(c) = shared.control.lock().unwrap().take() {
+        c.close();
+    }
+    for s in shared.media.lock().unwrap().drain(..) {
+        s.close();
+    }
+}
+
+fn bitrate_at(target: i64, level: i32) -> i64 {
+    (target >> level).max(300_000).min(target.max(1))
+}
+
+/// Full rate, unless the video had to slow down within the last half hour.
+fn starting_level(target: i64) -> i32 {
+    let (bits, at) = *SLOWED_TO.lock().unwrap();
+    if bits <= 0 || chrono::Utc::now().timestamp_millis() - at > 30 * 60_000 {
+        return 0;
+    }
+    (0..=3).find(|l| bitrate_at(target, *l) <= bits).unwrap_or(3)
 }
 
 fn current_options(s: &Shared) -> String {
     let level = *s.level.lock().unwrap();
-    let bitrate = (s.target_bitrate >> level).max(300_000);
+    let bitrate = bitrate_at(s.target_bitrate, level);
     let mut opts = format!("{} video_bit_rate={bitrate}", s.base_options);
     if level >= 3 {
         opts.push_str(" max_size=720"); // keep text readable at very low rates
@@ -151,37 +202,70 @@ fn current_options(s: &Shared) -> String {
 
 fn open(shared: &Arc<Shared>) -> Result<()> {
     let options = current_options(shared);
-    // Long timeouts on the media streams: a phone showing a static screen
-    // sends no frames at all, and a dead tunnel shows up as a reset anyway.
-    let mut v = Stream::open(&shared.secret, Duration::from_secs(600))?;
+    // The answers come within seconds or not at all; the streams themselves
+    // may be silent for long (a still screen sends no frames), see below.
+    let answer = Duration::from_secs(30);
+    let mut v = Stream::open(&shared.secret, answer)?;
     v.write_all(format!("VIDEO {options}\n").as_bytes())?;
     let reply = v.read_line()?;
-    let scid = reply.strip_prefix("OK scid=").ok_or_else(|| anyhow!("phone: {reply}"))?.to_string();
+    let mut words = reply.strip_prefix("OK scid=").ok_or_else(|| anyhow!("phone: {reply}"))?.split(' ');
+    let scid = words.next().unwrap_or_default().to_string();
+    // "kept": the app is still open there as you left it, so don't start it again.
+    let kept = words.any(|w| w == "kept");
 
-    let mut a = Stream::open(&shared.secret, Duration::from_secs(600))?;
-    a.write_all(format!("AUDIO {scid}\n").as_bytes())?;
-    let areply = a.read_line()?;
-    if !areply.starts_with("OK") {
-        return Err(anyhow!("phone: {areply}"));
-    }
+    // An app in its own window comes without sound: the phone's sound is one stream.
+    let a = if shared.app.is_none() {
+        let mut a = Stream::open(&shared.secret, answer)?;
+        a.write_all(format!("AUDIO {scid}\n").as_bytes())?;
+        let areply = a.read_line()?;
+        if !areply.starts_with("OK") {
+            return Err(anyhow!("phone: {areply}"));
+        }
+        Some(a)
+    } else {
+        None
+    };
 
-    let mut c = Stream::open(&shared.secret, Duration::from_secs(30))?;
+    let mut c = Stream::open(&shared.secret, answer)?;
     c.write_all(format!("CTRL {scid}\n").as_bytes())?;
     let creply = c.read_line()?;
     if !creply.starts_with("OK") {
         return Err(anyhow!("phone: {creply}"));
     }
+    if let (Some(app), false) = (&shared.app, kept) {
+        c.write_all(&scrcpy::start_app(app))?;
+    }
+    {
+        let mut media = shared.media.lock().unwrap();
+        // Clones without a time limit; the setting is the socket's, so it holds for `v` and `a` too.
+        media.push(v.try_clone_for_read()?);
+        if let Some(a) = &a {
+            media.push(a.try_clone_for_read()?);
+        }
+    }
     let _ = c.write_all(&scrcpy::get_clipboard()); // start in sync with the phone
     let control_reader = c.try_clone_for_read()?;
     *shared.control.lock().unwrap() = Some(c);
+    if shared.stopped.load(Ordering::SeqCst) {
+        close_streams(shared); // stopped while this was opening
+        return Ok(());
+    }
 
     let s = shared.clone();
     std::thread::spawn(move || read_video(s, v));
-    let s = shared.clone();
-    std::thread::spawn(move || read_audio(s, a));
+    if let Some(a) = a {
+        let s = shared.clone();
+        std::thread::spawn(move || read_audio(s, a));
+    }
     let s = shared.clone();
     std::thread::spawn(move || read_control(s, control_reader));
     Ok(())
+}
+
+/// The wait before the next step up, after one that lasted `lasted`: doubled
+/// (to 8 minutes at most) if it failed within a minute, else back to 30 s.
+fn next_step_up_wait(wait: u64, lasted: Duration) -> u64 {
+    if lasted < Duration::from_secs(60) { (wait * 2).min(480) } else { 30 }
 }
 
 fn be32(b: &[u8], o: usize) -> u32 {
@@ -201,11 +285,11 @@ fn change_level(shared: &Arc<Shared>, new_level: i32, reason: &str) {
         return;
     }
     *shared.level.lock().unwrap() = new_level;
-    let bitrate = (shared.target_bitrate >> new_level).max(300_000) / 1000;
+    let bits = bitrate_at(shared.target_bitrate, new_level);
+    let bitrate = bits / 1000;
+    *SLOWED_TO.lock().unwrap() = (if new_level == 0 { 0 } else { bits }, chrono::Utc::now().timestamp_millis());
     let _ = shared.events.send(SessionEvent::Log(format!("{reason}: bitrate → {bitrate} kbps")));
-    if let Some(c) = shared.control.lock().unwrap().take() {
-        c.close();
-    }
+    close_streams(shared);
     let s = shared.clone();
     std::thread::spawn(move || {
         std::thread::sleep(Duration::from_millis(300)); // let the phone tear the old server down
@@ -235,6 +319,7 @@ fn read_video(shared: Arc<Shared>, mut s: Stream) {
         while !shared.stopped.load(Ordering::SeqCst) {
             let mut header = [0u8; 12];
             s.read_exact(&mut header)?;
+            LAST_FRAME_MS.store(chrono::Utc::now().timestamp_millis(), Ordering::Relaxed);
             // Session meta and frame headers share the 12-byte slot; the top bit tells them apart.
             if header[0] & 0x80 != 0 {
                 let (w, h) = (be32(&header, 4), be32(&header, 8));
@@ -291,12 +376,20 @@ fn read_video(shared: Arc<Shared>, mut s: Stream) {
             if backlog > 0.35 {
                 let since = *slow_since.get_or_insert(now);
                 if now.duration_since(since).as_secs_f64() > 1.5 && level < 3 {
+                    {
+                        let mut step = shared.step_up.lock().unwrap();
+                        if let Some(at) = step.1.take() {
+                            step.0 = next_step_up_wait(step.0, now.duration_since(at));
+                        }
+                    }
                     change_level(&shared, level + 1, &format!("Link is slow ({} ms behind)", (backlog * 1000.0) as i64));
                     return Ok(());
                 }
             } else {
                 slow_since = None;
-                if level > 0 && now.duration_since(level_start).as_secs() > 30 && backlog < 0.1 {
+                let wait = shared.step_up.lock().unwrap().0;
+                if level > 0 && now.duration_since(level_start).as_secs() > wait && backlog < 0.1 {
+                    shared.step_up.lock().unwrap().1 = Some(now);
                     change_level(&shared, level - 1, "Link looks fine again");
                     return Ok(());
                 }
@@ -378,5 +471,25 @@ fn read_control(shared: Arc<Shared>, mut s: Stream) {
             }
             _ => return,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn slower_levels_never_ask_for_more_than_the_setting() {
+        assert_eq!((0..=3).map(|l| bitrate_at(2_000_000, l)).collect::<Vec<_>>(), [2_000_000, 1_000_000, 500_000, 300_000]);
+        assert_eq!(bitrate_at(200_000, 3), 200_000);
+    }
+
+    #[test]
+    fn failed_step_ups_wait_longer_each_time() {
+        let soon = Duration::from_secs(5);
+        assert_eq!(next_step_up_wait(30, soon), 60);
+        assert_eq!(next_step_up_wait(240, soon), 480);
+        assert_eq!(next_step_up_wait(480, soon), 480);
+        assert_eq!(next_step_up_wait(480, Duration::from_secs(300)), 30);
     }
 }

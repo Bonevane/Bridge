@@ -778,11 +778,7 @@ object Daemon {
         android.graphics.BitmapFactory.decodeByteArray(raw, 0, raw.size, o)
         val mime = o.outMimeType ?: error("not a picture")
         if (raw.size <= 600_000 && (mime == "image/png" || mime == "image/jpeg")) return mime to raw
-        o.inSampleSize = Integer.highestOneBit((maxOf(o.outWidth, o.outHeight) / 2560).coerceAtLeast(1))
-        o.inJustDecodeBounds = false
-        var b = android.graphics.BitmapFactory.decodeByteArray(raw, 0, raw.size, o) ?: error("can't decode it")
-        val scale = 2560f / maxOf(b.width, b.height)
-        if (scale < 1) b = android.graphics.Bitmap.createScaledBitmap(b, (b.width * scale).toInt(), (b.height * scale).toInt(), true)
+        val b = Upright.decode(raw, 2560) ?: error("can't decode it")
         val out = java.io.ByteArrayOutputStream()
         b.compress(android.graphics.Bitmap.CompressFormat.JPEG, 88, out)
         return "image/jpeg" to out.toByteArray()

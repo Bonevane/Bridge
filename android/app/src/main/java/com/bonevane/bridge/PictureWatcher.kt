@@ -1,7 +1,6 @@
 package com.bonevane.bridge
 
 import android.graphics.Bitmap
-import android.graphics.BitmapFactory
 import java.io.ByteArrayOutputStream
 import java.net.Socket
 import java.net.SocketTimeoutException
@@ -55,7 +54,7 @@ class PictureWatcher(private val ble: () -> BleLink?) {
         /** As it is when it's light already; else as a WebP that is (a good quarter smaller than a JPEG). */
         fun smaller(mime: String, bytes: ByteArray): Pair<String, ByteArray>? {
             if (bytes.size <= LIGHT) return mime to bytes
-            var picture = BitmapFactory.decodeByteArray(bytes, 0, bytes.size) ?: return null
+            var picture = Upright.decode(bytes, 1600) ?: return null
             for ((side, quality) in listOf(1600 to 80, 1600 to 60, 1280 to 55, 1000 to 50)) {
                 val scale = side.toFloat() / maxOf(picture.width, picture.height)
                 if (scale < 1) picture = Bitmap.createScaledBitmap(picture, (picture.width * scale).toInt().coerceAtLeast(1),

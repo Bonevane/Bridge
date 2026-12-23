@@ -1666,6 +1666,8 @@ final class BridgeController: ObservableObject {
         bluetoothLink.onMedia = { [weak self] fields in
             Task { @MainActor in
                 guard let self = self else { return }
+                var fields = fields
+                if Date().timeIntervalSince(self.volumeMovedAt) < 1, fields["vol"] != nil, let mine = self.media["vol"] { fields["vol"] = mine }
                 self.media = fields["state"] == "none" ? [:] : fields
                 self.mediaReceivedAt = Date()
                 self.mediaArt = fields["art"].flatMap { self.artByKey[$0] }
@@ -1931,7 +1933,14 @@ final class BridgeController: ObservableObject {
     /// is extrapolated from then).
     @Published var media: [String: String] = [:]
     @Published var mediaReceivedAt = Date()
-    @Published var mediaArt: NSImage?
+    @Published var mediaArt: NSImage? {
+        didSet { if mediaArt !== oldValue { mediaColor = mediaArt.map(AlbumColor.of) ?? AlbumColor.plain } }
+    }
+    /// The cover's own colour, for the volume slider.
+    @Published private(set) var mediaColor = AlbumColor.plain
+    /// When the volume slider last moved here. The phone answers every step, and
+    /// late answers would pull the slider back under your pointer.
+    private var volumeMovedAt = Date.distantPast
     private var artByKey: [String: NSImage] = [:]
     /// "nearby" or "anywhere": the mode chosen on the phone.
     @Published var phoneMode = ""
@@ -2021,6 +2030,14 @@ final class BridgeController: ObservableObject {
         NSApp.activate(ignoringOtherApps: true)
         window.makeKeyAndOrderFront(nil)
         window.model.start()
+    }
+
+    /// The phone's media volume, in its own steps (25 on a Pixel).
+    func setMediaVolume(_ step: Int) {
+        guard bluetoothLinked, media["vol"] != String(step) else { return }
+        volumeMovedAt = Date()
+        media["vol"] = String(step)
+        bluetoothLink.media("volume \(step)")
     }
 
     func mediaCommand(_ command: String) {

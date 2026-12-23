@@ -851,6 +851,7 @@ struct FileIcon: View {
             if let image = previews.images[Previews.key(entry, path)] {
                 Image(nsImage: image).resizable().aspectRatio(contentMode: .fill)
                     .frame(width: 22, height: 22).clipShape(RoundedRectangle(cornerRadius: 4))
+                    .contentShape(Rectangle())      // or a tall photo takes the clicks of the rows around it
             } else {
                 Image(systemName: entry.isDir ? "folder.fill" : Previews.has(entry.name) ? "photo" : "doc")
                     .foregroundStyle(entry.isDir ? Color.accentColor : .secondary)

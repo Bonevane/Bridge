@@ -382,17 +382,25 @@ struct NowPlayingCard: View {
             if duration > 0 {
                 TimelineView(.periodic(from: .now, by: 1)) { context in seekBar(position: position(at: context.date)) }
             }
+            if let steps = Int(m["volmax"] ?? ""), steps > 0, let step = Int(m["vol"] ?? "") {
+                VolumeSlider(step: step, steps: steps, color: bridge.mediaColor, set: bridge.setMediaVolume)
+            }
         }
         .padding(13)
         .foregroundStyle(.white)
         .background {
-            if let art = bridge.mediaArt {
-                Image(nsImage: art).resizable().scaledToFill().scaleEffect(1.5).blur(radius: 34, opaque: true)
-                    .overlay(Color.black.opacity(0.32))
-            } else {
-                LinearGradient(colors: [Color(red: 0.27, green: 0.30, blue: 0.42), Color(red: 0.17, green: 0.19, blue: 0.28)],
-                               startPoint: .top, endPoint: .bottom)
+            // The cover is far bigger than the card. Cutting it to shape only hides
+            // the rest: it would still take the clicks there, such as Mirror Phone's.
+            Group {
+                if let art = bridge.mediaArt {
+                    Image(nsImage: art).resizable().scaledToFill().scaleEffect(1.5).blur(radius: 34, opaque: true)
+                        .overlay(Color.black.opacity(0.32))
+                } else {
+                    LinearGradient(colors: [Color(red: 0.27, green: 0.30, blue: 0.42), Color(red: 0.17, green: 0.19, blue: 0.28)],
+                                   startPoint: .top, endPoint: .bottom)
+                }
             }
+            .allowsHitTesting(false)
         }
         .clipShape(shape)
         .overlay(shape.strokeBorder(.white.opacity(0.18), lineWidth: 0.5))
@@ -409,6 +417,7 @@ struct NowPlayingCard: View {
         }
         .frame(width: 54, height: 54)
         .clipShape(RoundedRectangle(cornerRadius: 9, style: .continuous))
+        .allowsHitTesting(false)
     }
 
     private func seekBar(position: Double) -> some View {

@@ -81,6 +81,7 @@ struct PhoneScreenView: View {
             if let wallpaper = picture.wallpaper {
                 Image(nsImage: wallpaper).resizable().interpolation(.high).aspectRatio(contentMode: .fill)
                     .frame(width: width, height: height)
+                    .contentShape(Rectangle())      // or a wide one takes the clicks next to it
             } else if picture.id.isEmpty {
                 DefaultWallpaper()                                  // nothing known about it yet
             } else {

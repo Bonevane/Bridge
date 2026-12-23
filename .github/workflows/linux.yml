@@ -105,8 +105,11 @@ jobs:
           zip -j "Bridge-$version-linux-x86_64.zip" target/release/Bridge target/release/dumbpipe target/release/adb ui/fonts/GoogleSansFlex-OFL.txt target/release/*-LICENSE.txt target/release/*-NOTICE.txt
           # Only what was packed, in a folder of its own, still has to find its libraries.
           mkdir /tmp/packed && unzip -q Bridge-*.zip -d /tmp/packed && ls -l /tmp/packed
-          for f in Bridge dumbpipe adb; do test -x /tmp/packed/$f; ! ldd /tmp/packed/$f 2>&1 | grep 'not found'; done
-          /tmp/packed/dumbpipe --version; /tmp/packed/adb version
+          for f in Bridge dumbpipe adb; do
+            test -x /tmp/packed/$f || exit 1
+            if ldd /tmp/packed/$f 2>&1 | grep 'not found'; then exit 1; fi
+          done
+          /tmp/packed/dumbpipe --help > /dev/null && /tmp/packed/adb version
       - uses: actions/upload-artifact@v4
         with:
           name: Bridge-linux

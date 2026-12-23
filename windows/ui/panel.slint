@@ -192,6 +192,54 @@ component MediaButton inherits Rectangle {
 }
 
 // What the phone is playing, coloured by its cover, with a bar you can drag.
+// The phone's volume: Material's thick track in the cover's colour, with an
+// upright handle that widens while it's held.
+component VolumeSlider inherits Rectangle {
+    property <float> dragging: -1;   // 0..1 while it's held
+    property <float> level: root.dragging >= 0 ? root.dragging : AppState.media-volume;
+    property <length> edge: 34px + (root.width - 45px) * root.level;   // clear of the speaker and of the end
+    height: 38px;
+    accessible-role: slider;
+    accessible-label: "Phone volume";
+    accessible-value: root.level;
+    accessible-value-minimum: 0;
+    accessible-value-maximum: 1;
+    Rectangle {
+        height: 26px;
+        border-radius: 9px;
+        clip: true;
+        background: AppState.media-color.with-alpha(0.2);
+        Rectangle { x: 0; width: root.edge; background: AppState.media-color; }
+        Icon {
+            x: 9px;
+            source: root.level < 0.01 ? @image-url("icons/volume-off.svg") : root.level < 0.5 ? @image-url("icons/volume-down.svg") : @image-url("icons/volume-up.svg");
+            tint: #000000b8; width: 16px; height: 16px;
+        }
+    }
+    Rectangle {
+        x: root.edge - self.width / 2;
+        width: root.dragging >= 0 ? 22px : 14px;
+        height: 38px;
+        border-radius: 7px;
+        background: @linear-gradient(180deg, #ffffffeb, #ffffffc8);
+        drop-shadow-blur: 6px;
+        drop-shadow-offset-y: 1px;
+        drop-shadow-color: #00000050;
+        animate width { duration: 160ms; easing: ease-out; }
+    }
+    TouchArea {
+        mouse-cursor: MouseCursor.pointer;
+        pointer-event(e) => {
+            if (e.kind == PointerEventKind.down || (e.kind == PointerEventKind.move && self.pressed)) {
+                root.dragging = clamp((self.mouse-x - 34px) / (root.width - 45px), 0, 1);
+                AppState.set-volume(root.dragging);
+            } else if (e.kind == PointerEventKind.up || e.kind == PointerEventKind.cancel) {
+                root.dragging = -1;
+            }
+        }
+    }
+}
+
 component SongCard inherits Piece {
     solid: true;
     property <float> dragging: -1;   // 0..1 while the bar is held
@@ -265,6 +313,7 @@ component SongCard inherits Piece {
             }
             Text { text: AppState.media-length; color: #ffffffd0; font-family: Theme.font; font-size: 11px; vertical-alignment: center; }
         }
+        if AppState.media-volume >= 0 : VolumeSlider { }
     }
 }
 

@@ -188,8 +188,11 @@ struct App {
     /// Now Playing from the phone (see protocol::parse_media), and when it came.
     media: std::collections::HashMap<String, String>,
     media_received: Instant,
-    /// Album art by key: the cover, and the glow behind the card.
-    art: std::collections::HashMap<String, (slint::Image, slint::Image)>,
+    /// When the volume was last moved here: late answers from the phone would
+    /// pull the slider back under the pointer.
+    volume_moved: Option<Instant>,
+    /// Album art by key: the cover, the glow behind the card, and its colour.
+    art: std::collections::HashMap<String, (slint::Image, slint::Image, slint::Color)>,
     /// The mirroring watchdog (see watch_session): when it last asked, and
     /// how many asks in a row went unanswered.
     session_ping_at: Instant,
@@ -289,6 +292,7 @@ impl App {
             paired_in_windows: None,
             media: Default::default(),
             media_received: Instant::now(),
+            volume_moved: None,
             art: Default::default(),
             phone_status: Default::default(),
             session_ping_at: Instant::now(),
@@ -953,13 +957,22 @@ impl App {
         ui.set_media_elapsed(if dur > 0.0 { clock(now).into() } else { "".into() });
         ui.set_media_length(if dur > 0.0 { clock(dur).into() } else { "".into() });
         match m.get("art").and_then(|k| self.art.get(k)) {
-            Some((cover, glow)) => {
+            Some((cover, glow, color)) => {
+                ui.set_media_color(*color);
                 ui.set_media_art(cover.clone());
                 ui.set_media_glow(glow.clone());
                 ui.set_media_has_art(true);
             }
-            None => ui.set_media_has_art(false),
+            None => {
+                ui.set_media_has_art(false);
+                ui.set_media_color(picture::PLAIN);
+            }
         }
+        let step = |k| m.get(k).and_then(|v| v.parse::<f32>().ok());
+        ui.set_media_volume(match (step("vol"), step("volmax")) {
+            (Some(v), Some(max)) if max > 0.0 => (v / max).clamp(0.0, 1.0),
+            _ => -1.0,
+        });
     }
 
     // MARK: - Tunnel and mirroring
@@ -1175,7 +1188,12 @@ impl App {
                     let _ = b.send_command(&format!("dismiss {id}"));
                 }
             }
-            Event::Media(fields) => {
+            Event::Media(mut fields) => {
+                if self.volume_moved.is_some_and(|t| t.elapsed() < Duration::from_secs(1)) && fields.contains_key("vol") {
+                    if let Some(mine) = self.media.get("vol") {
+                        fields.insert("vol".into(), mine.clone());
+                    }
+                }
                 self.media = fields;
                 self.media_received = Instant::now();
                 self.show_media();
@@ -1186,6 +1204,7 @@ impl App {
                         let rgba = img.into_rgba8();
                         let (w, h) = rgba.dimensions();
                         let glow = picture::glow(&rgba);
+                        let color = picture::color(&rgba);
                         let buf = slint::SharedPixelBuffer::<slint::Rgba8Pixel>::clone_from_slice(rgba.as_raw(), w, h);
                         if self.art.len() > 30 {
                             // Keep the current cover; drop the rest.
@@ -1196,7 +1215,7 @@ impl App {
                         if self.media.get("art").map(|a| a.is_empty()).unwrap_or(false) {
                             self.media.insert("art".into(), key.clone());
                         }
-                        self.art.insert(key, (slint::Image::from_rgba8(buf), glow));
+                        self.art.insert(key, (slint::Image::from_rgba8(buf), glow, color));
                         self.show_media();
                     }
                     Err(e) => self.log("media", &format!("couldn't read the album art: {e}")),
@@ -1687,6 +1706,22 @@ fn main() {
                 app.media_received = Instant::now();
                 app.show_media();
             }
+        });
+        // The phone's media volume, in its own steps (25 on a Pixel).
+        let a = app.clone();
+        ui.on_set_volume(move |level| {
+            let mut app = a.borrow_mut();
+            let Some(max) = app.media.get("volmax").and_then(|v| v.parse::<f32>().ok()) else { return };
+            let step = (level * max).round().to_string();
+            if app.media.get("vol") == Some(&step) {
+                return;
+            }
+            if let Some(b) = &app.ble {
+                let _ = b.send_command(&format!("media volume {step}"));
+            }
+            app.volume_moved = Some(Instant::now());
+            app.media.insert("vol".into(), step);
+            app.show_media();
         });
         let a = app.clone();
         ui.on_open_settings(move || a.borrow_mut().open_settings(None));

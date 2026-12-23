@@ -81,3 +81,45 @@ pub fn glow(cover: &image::RgbaImage) -> Image {
     }
     to_slint(&middle)
 }
+
+/// The slider's colour for covers without any, and songs without a cover.
+pub const PLAIN: slint::Color = slint::Color::from_rgb_u8(224, 224, 224);
+
+/// The colour a cover is remembered by: its strongest hue, made light enough to
+/// stand on the card (which is a darkened blur of the same cover).
+pub fn color(cover: &image::RgbaImage) -> slint::Color {
+    let small = image::imageops::resize(cover, 32, 32, image::imageops::FilterType::Triangle);
+    // 18 groups of similar hues; strong, bright pixels count most.
+    let (mut weight, mut hue, mut strength) = ([0f32; 18], [0f32; 18], [0f32; 18]);
+    for p in small.pixels() {
+        let c = slint::Color::from_rgb_u8(p[0], p[1], p[2]).to_hsva();
+        let k = c.saturation * c.saturation * c.value;
+        let i = ((c.hue / 20.0) as usize).min(17);
+        weight[i] += k;
+        hue[i] += c.hue * k;
+        strength[i] += c.saturation * k;
+    }
+    let i = (0..18).max_by(|a, b| weight[*a].total_cmp(&weight[*b])).unwrap_or(0);
+    if weight.iter().sum::<f32>() / 1024.0 <= 0.02 {
+        return PLAIN;
+    }
+    slint::Color::from_hsva(hue[i] / weight[i], (strength[i] / weight[i] * 0.75).min(0.55), 0.92, 1.0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_covers_colour_is_its_strongest_hue() {
+        let mut blue = image::RgbaImage::from_pixel(64, 64, image::Rgba([20, 20, 20, 255]));
+        for (x, _, p) in blue.enumerate_pixels_mut() {
+            if x > 40 {
+                *p = image::Rgba([30, 80, 220, 255]);
+            }
+        }
+        let c = color(&blue);
+        assert!(c.blue() > c.red() && c.blue() > 220);
+        assert_eq!(color(&image::RgbaImage::from_pixel(8, 8, image::Rgba([90, 90, 90, 255]))), PLAIN);
+    }
+}

@@ -97,7 +97,10 @@ export global AppState {
     in-out property <float> media-position: 0;   // 0..1
     in-out property <string> media-elapsed: "";
     in-out property <string> media-length: "";
+    in-out property <float> media-volume: -1;    // 0..1; below 0: can't be changed
+    in-out property <color> media-color: #e0e0e0;   // the cover's own, for the volume
     callback media(string);
+    callback set-volume(float);
     callback seek(float);
 
     // The newest sign-in code from a text or email, while it's fresh.

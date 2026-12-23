@@ -83,6 +83,14 @@ jobs:
             [System.Drawing.Graphics]::FromImage($shot).CopyFromScreen($b.Location, [System.Drawing.Point]::Empty, $b.Size)
             $name = if ($mode) { $mode.Trim("-") } else { "launched" }
             $shot.Save("$env:RUNNER_TEMP\shots\$name.png")
+            # The gaps around the panel's cards must be see-through, not a black box.
+            if ($name -eq "panel") {
+              $black = 0; $all = 0
+              for ($x = $b.Width / 2; $x -lt $b.Width; $x += 4) { for ($y = $b.Height / 2; $y -lt $b.Height - 60; $y += 4) {
+                $all++; if (($shot.GetPixel($x, $y).ToArgb() -band 0xffffff) -eq 0) { $black++ } } }
+              Write-Host "black around the panel: $black of $all"
+              if ($black * 20 -gt $all) { throw "the panel isn't see-through" }
+            }
             if ($p.HasExited) { Get-Content "$env:APPDATA\Bridge\Bridge.log"; throw "Bridge $mode stopped by itself" }
             Stop-Process $p; Start-Sleep 1
           }

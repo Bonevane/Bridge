@@ -40,6 +40,7 @@ object AppScreen {
         override fun getPackageName() = "com.android.shell"
         override fun getOpPackageName() = "com.android.shell"
         override fun getApplicationContext(): Context = this
+        @androidx.annotation.RequiresApi(31)    // Android 11 has no such thing, and doesn't ask
         override fun getAttributionSource(): AttributionSource =
             AttributionSource.Builder(android.os.Process.myUid()).setPackageName("com.android.shell").build()
     }

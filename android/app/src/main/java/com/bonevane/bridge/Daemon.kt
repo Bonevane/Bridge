@@ -740,8 +740,16 @@ object Daemon {
             if ((0 until d.mimeTypeCount).none { d.getMimeType(it).startsWith("image/") }) continue
             runCatching {
                 val uri = clipboard.clip()?.getItemAt(0)?.uri?.takeIf { it.scheme == "content" } ?: error("no picture in it")
-                val raw = readContent(uri)
-                val (mime, bytes) = smaller(raw)
+                // Some apps offer the picture a moment before it's fully written.
+                var tries = 0
+                val (mime, bytes) = run {
+                    while (true) {
+                        val r = runCatching { smaller(readContent(uri)) }
+                        if (r.isSuccess || ++tries == 4) return@run r.getOrThrow()
+                        Thread.sleep(700)
+                    }
+                    @Suppress("UNREACHABLE_CODE") error("")
+                }
                 s.getOutputStream().apply { write("${bytes.size} $mime\n".toByteArray()); write(bytes); flush() }
                 log("copied picture sent: ${bytes.size} bytes")
             }.onFailure { log("copied picture not sent: $it") }

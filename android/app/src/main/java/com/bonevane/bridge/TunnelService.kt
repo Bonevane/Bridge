@@ -141,6 +141,7 @@ class TunnelService : Service() {
     var ble: BleLink? = null
         private set
     var clipboard: ClipboardWatcher? = null
+    private var pictures: PictureWatcher? = null
         private set
 
     override fun onBind(intent: Intent?): IBinder? = null
@@ -304,6 +305,7 @@ class TunnelService : Service() {
         ble = BleLink(this).also { runCatching { it.start() }.onFailure { e -> TunnelState.log("Bluetooth: ${e.message}") } }
         // Copying on the phone reaches the Mac through here (see ClipboardWatcher).
         clipboard = ClipboardWatcher { ble }.also { it.start() }
+        pictures = PictureWatcher { ble }.also { it.start() }
         current = this
         // Bluetooth and the tunnel are independent: with the tunnel off, the
         // phone still mirrors notifications and the clipboard to a nearby Mac,
@@ -506,6 +508,7 @@ class TunnelService : Service() {
         ble?.stop()
         ble = null
         clipboard?.stop()
+        pictures?.stop()
         clipboard = null
         current = null
         wifiLock?.let { if (it.isHeld) it.release() }

@@ -64,6 +64,10 @@ android {
         compose = true
     }
 
+    // Something the oldest supported Android doesn't have stops the build: it
+    // would only show up as a crash on phones nobody here owns.
+    lint { fatal += "NewApi" }
+
     packaging {
         jniLibs {
             // Extract native libs to disk at install time, so we can execute

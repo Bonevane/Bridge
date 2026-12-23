@@ -36,7 +36,7 @@ object ClipImage {
         val size = sb.trim().split(' ').getOrNull(0)?.toLongOrNull() ?: return reply("ERR bad size")
         val ext = when (sb.trim().split(' ').getOrNull(1)) { "image/png" -> "png"; "image/jpeg" -> "jpg"; else -> return reply("ERR not a picture") }
         if (size !in 1..MAX) return reply("ERR too big")
-        val file = File(dir(ctx), Pairing.nonce().take(16) + "." + ext)
+        val file = newFile(ctx, ext)
         file.outputStream().use { out ->
             val buf = ByteArray(64 * 1024)
             var left = size
@@ -46,6 +46,19 @@ object ClipImage {
                 out.write(buf, 0, r); left -= r
             }
         }
+        reply(copy(ctx, file)?.let { "ERR $it" } ?: "OK")
+    }
+
+    /** A picture that came over Bluetooth. Returns what went wrong, or null. Blocking. */
+    fun put(ctx: Context, mime: String, bytes: ByteArray): String? {
+        val ext = when (mime) { "image/png" -> "png"; "image/jpeg" -> "jpg"; else -> return "not a picture" }
+        return copy(ctx, newFile(ctx, ext).apply { writeBytes(bytes) })
+    }
+
+    private fun newFile(ctx: Context, ext: String) = File(dir(ctx), Pairing.nonce().take(16) + "." + ext)
+
+    /** Puts [file] on the clipboard. */
+    private fun copy(ctx: Context, file: File): String? {
         dir(ctx).listFiles()?.filter { it != file }?.forEach { it.delete() }     // one clipboard, one picture
         val uri = Uri.parse("content://com.bonevane.bridge.clip/${file.name}")
         val done = java.util.concurrent.CountDownLatch(1)
@@ -58,7 +71,7 @@ object ClipImage {
             done.countDown()
         }
         done.await(5, java.util.concurrent.TimeUnit.SECONDS)
-        reply(problem?.let { "ERR $it" } ?: "OK")
+        return problem
     }
 }
 

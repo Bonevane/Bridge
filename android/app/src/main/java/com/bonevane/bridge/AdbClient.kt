@@ -252,7 +252,7 @@ class AdbKey private constructor(private val privateKey: RSAPrivateKey) {
         val n = publicKey.modulus
         val r32 = BigInteger.ONE.shiftLeft(32)
         val n0inv = n.mod(r32).modInverse(r32).negate()
-        val rr = BigInteger.ONE.shiftLeft(MODULUS_BYTES * 8).modPow(BigInteger.TWO, n)
+        val rr = BigInteger.ONE.shiftLeft(MODULUS_BYTES * 8).modPow(BigInteger.valueOf(2), n)   // BigInteger.TWO needs Android 13
         val buf = ByteBuffer.allocate(4 + 4 + MODULUS_BYTES * 2 + 4).order(ByteOrder.LITTLE_ENDIAN)
         buf.putInt(MODULUS_WORDS).putInt(n0inv.toInt())
         n.toLittleEndianWords().forEach { buf.putInt(it) }

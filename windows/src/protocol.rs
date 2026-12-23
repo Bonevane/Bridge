@@ -33,6 +33,8 @@ pub enum Kind {
     Shared = 12,
     /// The phone's wallpaper, answering "wallpaper": "<id>\t<#rrggbb>\t<base64 JPEG or nothing>" (LockPicture.kt).
     Wallpaper = 13,
+    /// Part of a copied picture, both ways (see PictureParts).
+    Picture = 14,
 }
 
 impl Kind {
@@ -51,6 +53,7 @@ impl Kind {
             11 => Kind::Codes,
             12 => Kind::Shared,
             13 => Kind::Wallpaper,
+            14 => Kind::Picture,
             _ => return None,
         })
     }
@@ -110,6 +113,45 @@ impl Inbox {
         }
         let out = std::mem::take(&mut self.buffer);
         kind.map(|k| (k, out))
+    }
+}
+
+/// A copied picture on its way over Bluetooth, cut into messages small enough
+/// for others to go in between (PictureParts.kt has the same):
+/// `<picture> <part> <parts> <mime>\n<bytes>`.
+#[derive(Default)]
+pub struct PictureParts {
+    id: String,
+    parts: Vec<Option<Vec<u8>>>,
+}
+
+impl PictureParts {
+    /// Adds one part; returns the picture's bytes when it was the last one missing.
+    pub fn add(&mut self, message: &[u8]) -> Option<Vec<u8>> {
+        let line = message.iter().take(100).position(|b| *b == b'\n')?;
+        let head = std::str::from_utf8(&message[..line]).ok()?;
+        let head: Vec<&str> = head.split(' ').collect();
+        let (part, count): (usize, usize) = (head.get(1)?.parse().ok()?, head.get(2)?.parse().ok()?);
+        if !(1..=200).contains(&count) || part >= count {
+            return None;
+        }
+        if self.id != head[0] || self.parts.len() != count {
+            self.id = head[0].to_string();
+            self.parts = vec![None; count];
+        }
+        self.parts[part] = Some(message[line + 1..].to_vec());
+        if self.parts.iter().any(|p| p.is_none()) {
+            return None;
+        }
+        self.id.clear();
+        Some(std::mem::take(&mut self.parts).into_iter().flatten().flatten().collect())
+    }
+
+    #[cfg_attr(target_os = "linux", allow(dead_code))]
+    pub fn split(mime: &str, bytes: &[u8]) -> Vec<Vec<u8>> {
+        let (id, parts) = (nonce(), bytes.chunks(6000));
+        let count = parts.len();
+        parts.enumerate().map(|(i, p)| [format!("{id} {i} {count} {mime}\n").as_bytes(), p].concat()).collect()
     }
 }
 
@@ -350,6 +392,17 @@ mod tests {
     #[test]
     fn empty_message_is_one_chunk() {
         assert_eq!(chunk(Kind::Ping, "", 20), vec![vec![3, 0]]);
+    }
+
+    #[test]
+    fn a_picture_comes_back_whole() {
+        let picture: Vec<u8> = (0..20_001u32).map(|i| (i * 7) as u8).collect();
+        let parts = PictureParts::split("image/png", &picture);
+        let mut into = PictureParts::default();
+        assert_eq!(into.add(b"nonsense"), None);
+        assert_eq!(into.add(b"a 5 2 image/png\nAAAA"), None);
+        assert_eq!(parts.iter().filter_map(|p| into.add(p)).collect::<Vec<_>>(), vec![picture]);
+        assert_eq!(PictureParts::split("image/png", &[1]).iter().find_map(|p| into.add(p)), Some(vec![1]));
     }
 
     #[test]

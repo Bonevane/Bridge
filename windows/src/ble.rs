@@ -119,12 +119,12 @@ pub struct Ble {
     /// Outgoing messages. A writer thread drains this, so a slow or dead
     /// link never blocks the window (a write to a bonded phone could take
     /// 60 s to time out, and it used to do so on the UI thread).
-    outbox: Sender<(Kind, String)>,
+    outbox: Sender<(Kind, Vec<u8>)>,
 }
 
 impl Ble {
     pub fn new(secret: &str, events: Sender<Event>) -> Self {
-        let (outbox, outbox_rx) = std::sync::mpsc::channel::<(Kind, String)>();
+        let (outbox, outbox_rx) = std::sync::mpsc::channel::<(Kind, Vec<u8>)>();
         let link = Arc::new(Mutex::new(Link {
                 device: None,
                 rx: None,
@@ -144,15 +144,34 @@ impl Ble {
             }));
         let writer_link = link.clone();
         std::thread::spawn(move || {
-            for (kind, text) in outbox_rx {
+            // A picture's pieces wait here until nothing else has to go out, so a
+            // click or a copied word never queues behind a whole picture.
+            let mut pictures = std::collections::VecDeque::<Vec<u8>>::new();
+            loop {
+                let next = if pictures.is_empty() { outbox_rx.recv().ok() } else { outbox_rx.try_recv().ok() };
+                let (kind, message) = match next {
+                    Some((Kind::Picture, piece)) => {
+                        // "<picture> 0 ...": a newer copy replaces an unfinished one.
+                        if piece.split(|b| *b == b' ').nth(1) == Some(b"0") {
+                            pictures.clear();
+                        }
+                        pictures.push_back(piece);
+                        continue;
+                    }
+                    Some(message) => message,
+                    None => match pictures.pop_front() {
+                        Some(piece) => (Kind::Picture, piece),
+                        None => break, // Bridge is quitting
+                    },
+                };
                 let mut l = writer_link.lock().unwrap();
                 if !l.verified && kind != Kind::Command {
                     continue; // nobody to talk to; the message is stale anyway
                 }
                 let verified = l.verified;
                 let payload = match l.crypto.as_mut() {
-                    Some(c) if verified => c.seal(text.as_bytes()),
-                    _ => text.as_bytes().to_vec(),
+                    Some(c) if verified => c.seal(&message),
+                    _ => message,
                 };
                 if let Err(e) = write_chunks(&l, kind, &payload) {
                     crate::log!("bluetooth", "send failed: {e:#}");
@@ -354,7 +373,14 @@ impl Ble {
         if !self.link.lock().unwrap().verified && kind != Kind::Command {
             bail!("not linked");
         }
-        self.outbox.send((kind, text.to_string())).map_err(|_| anyhow!("writer gone"))
+        self.outbox.send((kind, text.as_bytes().to_vec())).map_err(|_| anyhow!("writer gone"))
+    }
+
+    /// A copied picture for the phone, in the pieces PictureParts makes.
+    pub fn send_picture(&self, pieces: Vec<Vec<u8>>) {
+        for piece in pieces {
+            let _ = self.outbox.send((Kind::Picture, piece));
+        }
     }
 
     /// The phone is about to restart for an update: its app goes away while
@@ -669,17 +695,17 @@ fn receive(bytes: &[u8], link: &Arc<Mutex<Link>>, events: &Sender<Event>, secret
     if !l.verified {
         return; // nothing from an unverified phone counts
     }
-    let text = match l.crypto.as_mut() {
+    let message = match l.crypto.as_mut() {
         Some(c) => match c.open(&raw) {
-            Some(p) => String::from_utf8_lossy(&p).into_owned(),
+            Some(p) => p,
             None => {
                 crate::log!("bluetooth", "dropped a message that didn't decrypt");
                 return;
             }
         },
-        None => String::from_utf8_lossy(&raw).into_owned(),
+        None => raw,
     };
-    crate::event::deliver(kind, text, events);
+    crate::event::deliver(kind, message, events);
 }
 
 /// A name for the log, without the address (which is a stable identifier).

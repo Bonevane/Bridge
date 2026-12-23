@@ -91,6 +91,11 @@ pub enum Event {
     Preview(String, Option<Picture>),
     /// Files shared to Bridge on the phone are waiting there; and how collecting them went.
     SharedWaiting,
+    /// Part of a picture copied on the phone, over Bluetooth.
+    PicturePart(Vec<u8>),
+    /// This computer's copied picture, ready for the phone: its type and bytes.
+    #[cfg_attr(target_os = "linux", allow(dead_code))]
+    PictureReady(&'static str, Vec<u8>),
     SharedDone(Result<Vec<std::path::PathBuf>, String>),
     /// A new folder for files from the phone was picked.
     DownloadFolder(std::path::PathBuf),
@@ -138,7 +143,12 @@ pub enum ReconnectStep {
 }
 
 /// A decrypted message from the phone, passed on as an event.
-pub fn deliver(kind: Kind, text: String, events: &Sender<Event>) {
+pub fn deliver(kind: Kind, message: Vec<u8>, events: &Sender<Event>) {
+    if kind == Kind::Picture {
+        let _ = events.send(Event::PicturePart(message));
+        return;
+    }
+    let text = String::from_utf8_lossy(&message).into_owned();
     match kind {
         Kind::Notification => {
             if let Some(n) = protocol::parse_notification(&text) {
@@ -182,7 +192,7 @@ pub fn deliver(kind: Kind, text: String, events: &Sender<Event>) {
         Kind::Shared => {
             let _ = events.send(Event::SharedWaiting);
         }
-        Kind::Ping | Kind::Command | Kind::Auth => {}
+        Kind::Ping | Kind::Command | Kind::Auth | Kind::Picture => {}
     }
 }
 

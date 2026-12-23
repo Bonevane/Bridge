@@ -188,6 +188,8 @@ struct App {
     /// Now Playing from the phone (see protocol::parse_media), and when it came.
     media: std::collections::HashMap<String, String>,
     media_received: Instant,
+    /// A picture copied on the phone, on its way over Bluetooth.
+    picture_parts: protocol::PictureParts,
     /// When the volume was last moved here: late answers from the phone would
     /// pull the slider back under the pointer.
     volume_moved: Option<Instant>,
@@ -292,6 +294,7 @@ impl App {
             paired_in_windows: None,
             media: Default::default(),
             media_received: Instant::now(),
+            picture_parts: Default::default(),
             volume_moved: None,
             art: Default::default(),
             phone_status: Default::default(),
@@ -366,6 +369,11 @@ impl App {
         self.settings.launch_at_login = st.get_launch_at_login();
         self.settings.use_bluetooth = st.get_use_bluetooth();
         self.settings.mirror_notifications = st.get_mirror_notifications();
+        if self.settings.sync_clipboard != st.get_sync_clipboard() {
+            if let Some(b) = self.ble.as_ref().filter(|_| self.linked) {
+                let _ = b.send_command(if st.get_sync_clipboard() { "pictures on" } else { "pictures off" });
+            }
+        }
         self.settings.sync_clipboard = st.get_sync_clipboard();
         self.settings.max_size = [720, 1024, 1280, 1600, 0][st.get_max_size_index().clamp(0, 4) as usize];
         self.settings.bitrate_mbps = BITRATES[st.get_bitrate_index().clamp(0, BITRATES.len() as i32 - 1) as usize];
@@ -986,6 +994,20 @@ impl App {
         if self.knows_modes() { self.phone_status.get("mode").map(String::as_str) == Some("anywhere") } else { self.phone_tunnel_on }
     }
 
+    /// A picture was copied here. With a phone or app window open it goes when it's
+    /// pasted there, full size; otherwise now, small, over Bluetooth.
+    fn offer_picture(&self) {
+        #[cfg(windows)]
+        if self.linked && self.any_session().is_none() && self.phone_status.get("pics").is_some_and(|v| v == "1") {
+            let tx = self.events_tx.clone();
+            std::thread::spawn(move || {
+                if let Ok((mime, bytes)) = clipboard::light_picture() {
+                    let _ = tx.send(Event::PictureReady(mime, bytes));
+                }
+            });
+        }
+    }
+
     /// The panel's switch: the mode itself, as if chosen on the phone.
     fn set_anywhere(&mut self, on: bool) {
         let Some(b) = self.ble.as_ref().filter(|_| self.linked) else { return };
@@ -1059,6 +1081,9 @@ impl App {
                 }
             }
         }
+        if std::mem::take(&mut self.clipboard.picture_copied) {
+            self.offer_picture();
+        }
         if let Some(at) = self.retry_ble_at {
             if Instant::now() >= at && self.ble.is_none() {
                 self.retry_ble_at = None;
@@ -1124,6 +1149,7 @@ impl App {
                     // Who we are, for the phone's Computers list and chips.
                     let _ = b.send_command(&format!("hello {PLATFORM} {}", computer_name()));
                     let _ = b.send_command("status");
+                    let _ = b.send_command(if self.settings.sync_clipboard { "pictures on" } else { "pictures off" });
                 }
             }
             Event::Dropped(why) => {
@@ -1299,6 +1325,23 @@ impl App {
             }
             Event::AppsListed(result) => {
                 self.apps_listed(result);
+                return;
+            }
+            Event::PicturePart(part) => {
+                // With a phone or app window open the full-size one comes through that.
+                if let Some(bytes) = self.picture_parts.add(&part).filter(|_| self.any_session().is_none()) {
+                    let _ = self.events_tx.send(Event::PhonePicture(bytes));
+                }
+                return;
+            }
+            Event::PictureReady(mime, bytes) => {
+                #[cfg(windows)]
+                if let Some(b) = self.ble.as_ref().filter(|_| self.linked) {
+                    b.send_picture(protocol::PictureParts::split(mime, &bytes));
+                    self.log("clipboard", &format!("sending a picture to the phone: {}", files::human_size(bytes.len() as u64)));
+                }
+                #[cfg(target_os = "linux")]
+                let _ = (mime, bytes);
                 return;
             }
             Event::PhonePicture(bytes) => {

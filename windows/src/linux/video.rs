@@ -19,8 +19,13 @@ pub struct Decoder {
     waiting_for_keyframe: bool,
 }
 
+/// OpenH264 plays H.264 only.
+pub fn can_h265() -> bool {
+    false
+}
+
 impl Decoder {
-    pub fn new() -> Result<Decoder> {
+    pub fn new(_h265: bool) -> Result<Decoder> {
         let inner = H264::new().map_err(|e| anyhow!("starting the H.264 decoder: {e}"))?;
         Ok(Decoder { inner, waiting_for_keyframe: true })
     }

@@ -5,7 +5,7 @@
 
 use crate::tunnel::Stream;
 use crate::{audio::AudioPlayer, scrcpy, video};
-use anyhow::{anyhow, Result};
+use anyhow::{anyhow, bail, Result};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex};
@@ -190,12 +190,24 @@ fn starting_level(target: i64) -> i32 {
     (0..=3).find(|l| bitrate_at(target, *l) <= bits).unwrap_or(3)
 }
 
+/// How often H.265 brought no picture. After the second time it's H.264 until
+/// Bridge restarts: this phone can't send it, or this PC can't play it after all.
+/// (The first may just have been the connection dropping.)
+static H265_FAILURES: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+fn use_h265() -> bool {
+    H265_FAILURES.load(Ordering::Relaxed) < 2 && video::can_h265()
+}
+
 fn current_options(s: &Shared) -> String {
     let level = *s.level.lock().unwrap();
     let bitrate = bitrate_at(s.target_bitrate, level);
     let mut opts = format!("{} video_bit_rate={bitrate}", s.base_options);
     if level >= 3 {
         opts.push_str(" max_size=720"); // keep text readable at very low rates
+    }
+    if use_h265() {
+        opts.push_str(" video_codec=h265");
     }
     opts
 }
@@ -301,6 +313,8 @@ fn change_level(shared: &Arc<Shared>, new_level: i32, reason: &str) {
 }
 
 fn read_video(shared: Arc<Shared>, mut s: Stream) {
+    let asked_h265 = use_h265();
+    let mut pictures = 0u64;
     let result: Result<()> = (|| {
         let mut name = [0u8; 64];
         s.read_exact(&mut name)?;
@@ -310,7 +324,8 @@ fn read_video(shared: Arc<Shared>, mut s: Stream) {
         let _ = shared.events.send(SessionEvent::Log(format!("Video from {device}, codec {}", String::from_utf8_lossy(&codec))));
         let _ = shared.events.send(SessionEvent::Device(device));
 
-        let mut decoder = video::Decoder::new()?;
+        let mut decoder = video::Decoder::new(&codec == b"h265")?;
+        let mut unseen = 0;
         let mut first: Option<(i64, Instant)> = None;
         let mut min_lag = f64::INFINITY;
         let mut slow_since: Option<Instant> = None;
@@ -336,6 +351,7 @@ fn read_video(shared: Arc<Shared>, mut s: Stream) {
             s.read_exact(&mut data)?;
             match decoder.handle(&data, is_config, is_key, pts) {
                 Ok(frames) => {
+                    pictures += frames.len() as u64;
                     for f in frames {
                         // Input coordinates are scaled against the video size.
                         // If the server's size packet never came (or didn't
@@ -356,6 +372,12 @@ fn read_video(shared: Arc<Shared>, mut s: Stream) {
             }
             if is_config {
                 continue;
+            }
+            if asked_h265 && pictures == 0 {
+                unseen += 1;
+                if unseen > 30 {
+                    bail!("30 frames and no picture");
+                }
             }
             // Adaptive bitrate: if frames arrive later and later relative to
             // their capture time, bits are queueing up on the link.
@@ -399,6 +421,13 @@ fn read_video(shared: Arc<Shared>, mut s: Stream) {
     })();
     if let Err(e) = result {
         if !shared.stopped.load(Ordering::SeqCst) && !shared.restarting.load(Ordering::SeqCst) {
+            if asked_h265 && pictures == 0 {
+                H265_FAILURES.fetch_add(1, Ordering::Relaxed);
+                let level = *shared.level.lock().unwrap();
+                let next = if use_h265() { "trying again" } else { "using H.264" };
+                change_level(&shared, level, &format!("No picture with H.265 ({e:#}), {next}"));
+                return;
+            }
             let _ = shared.events.send(SessionEvent::Ended(format!("{e:#}")));
         }
     }

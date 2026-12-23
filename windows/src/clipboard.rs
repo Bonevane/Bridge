@@ -18,6 +18,9 @@ pub struct Watcher {
     /// The last text we put on the clipboard ourselves (or sent), so a
     /// change that is just our own write isn't echoed back to the phone.
     pub last_synced: Option<String>,
+    /// Set by poll() when it was a picture. Windows only: on Linux, finding out
+    /// would mean fetching the whole picture twice a second.
+    pub picture_copied: bool,
 }
 
 #[cfg(windows)]
@@ -28,7 +31,7 @@ fn sequence() -> u32 {
 #[cfg(windows)]
 impl Watcher {
     pub fn new() -> Self {
-        Watcher { last_seq: sequence(), last_synced: None }
+        Watcher { last_seq: sequence(), last_synced: None, picture_copied: false }
     }
 
     /// Returns new text if the clipboard changed to something we didn't write.
@@ -38,7 +41,12 @@ impl Watcher {
             return None;
         }
         self.last_seq = seq;
-        let text = Clipboard::new().ok()?.get_text().ok()?;
+        let mut clipboard = Clipboard::new().ok()?;
+        let Ok(text) = clipboard.get_text() else {
+            self.picture_copied = clipboard.get_image().is_ok();
+            self.last_synced = None; // the same text again would be news now
+            return None;
+        };
         if text.is_empty() || self.last_synced.as_deref() == Some(text.as_str()) {
             return None;
         }
@@ -70,7 +78,7 @@ impl Watcher {
         let mut clipboard = Clipboard::new().map_err(|e| crate::log!("clipboard", "no clipboard: {e}")).ok();
         // What's there already was copied before Bridge started: not news.
         let last_synced = clipboard.as_mut().and_then(|c| c.get_text().ok());
-        Watcher { clipboard, last_synced }
+        Watcher { clipboard, last_synced, picture_copied: false }
     }
 
     /// Returns new text if the clipboard changed to something we didn't write.
@@ -105,13 +113,45 @@ pub fn decode_picture(bytes: &[u8]) -> Result<Picture> {
     Ok(Picture { width, height, rgba: rgba.into_raw() })
 }
 
-/// The picture on this computer's clipboard, made ready to paste: its type and
-/// bytes, at most 2560 px and small enough not to take minutes.
-fn copied_picture() -> Result<(&'static str, Vec<u8>)> {
+/// The picture on this computer's clipboard.
+fn copied_image() -> Result<image::DynamicImage> {
     let copied = Clipboard::new()?.get_image().map_err(|_| anyhow!("there's no picture on the clipboard"))?;
     let (w, h) = (copied.width as u32, copied.height as u32);
     let buffer = image::RgbaImage::from_raw(w, h, copied.bytes.into_owned()).context("the picture is damaged")?;
-    let mut picture = image::DynamicImage::ImageRgba8(buffer);
+    Ok(image::DynamicImage::ImageRgba8(buffer))
+}
+
+/// The copied picture, light enough for Bluetooth: seconds rather than a minute.
+#[cfg(windows)]
+pub fn light_picture() -> Result<(&'static str, Vec<u8>)> {
+    const LIMIT: usize = 100_000;
+    let mut picture = copied_image()?;
+    if picture.width() as usize * picture.height() as usize <= 1_500_000 {
+        let mut png = std::io::Cursor::new(Vec::new());
+        picture.write_to(&mut png, image::ImageFormat::Png)?;
+        if png.get_ref().len() <= LIMIT {
+            return Ok(("image/png", png.into_inner()));
+        }
+    }
+    let mut jpeg = Vec::new();
+    for (side, quality) in [(1600, 78), (1280, 68), (1000, 58)] {
+        if picture.width().max(picture.height()) > side {
+            picture = picture.resize(side, side, image::imageops::FilterType::Triangle);
+        }
+        jpeg.clear();
+        image::codecs::jpeg::JpegEncoder::new_with_quality(&mut jpeg, quality).encode_image(&picture.to_rgb8())?;
+        if jpeg.len() <= LIMIT {
+            break;
+        }
+    }
+    Ok(("image/jpeg", jpeg))
+}
+
+/// The copied picture made ready to paste: its type and bytes, at most 2560 px
+/// and small enough not to take minutes.
+fn copied_picture() -> Result<(&'static str, Vec<u8>)> {
+    let mut picture = copied_image()?;
+    let (w, h) = (picture.width(), picture.height());
     if w.max(h) > 2560 {
         picture = picture.resize(2560, 2560, image::imageops::FilterType::Triangle);
     }

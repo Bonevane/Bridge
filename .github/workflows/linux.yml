@@ -19,11 +19,13 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
         with:
-          workspaces: windows
+          workspaces: |
+            windows
+            tunnel/.build/dumbpipe -> ../target
       - name: Build tools and headers
         run: |
           sudo apt-get update
-          sudo apt-get install -y pkg-config nasm libdbus-1-dev libasound2-dev libfontconfig1-dev libfreetype6-dev libxkbcommon-dev libxkbcommon-x11-0 xvfb imagemagick x11-apps
+          sudo apt-get install -y pkg-config nasm libdbus-1-dev libasound2-dev libfontconfig1-dev libfreetype6-dev libxkbcommon-dev libxkbcommon-x11-0 xvfb imagemagick x11-apps x11-utils hsetroot xfwm4 xfce4-panel xfconf libgl1-mesa-dri libglx-mesa0 libegl1 mesa-vulkan-drivers
       - name: Build
         run: cargo build --release
       - name: Test
@@ -39,7 +41,8 @@ jobs:
           ! echo "$out" | grep -iE "51-bridge.*(invalid|error|unknown|ignoring)"
       - name: Bundle dumbpipe and adb
         run: |
-          curl -fsSL https://github.com/n0-computer/dumbpipe/releases/download/v0.39.0/dumbpipe-v0.39.0-linux-x86_64.tar.gz | tar xz -C target/release ./dumbpipe
+          ../tunnel/build.sh
+          cp ../tunnel/out/dumbpipe target/release/
           curl -fsSL -o pt.zip https://dl.google.com/android/repository/platform-tools-latest-linux.zip
           unzip -q -j pt.zip platform-tools/adb -d target/release
       # No Bluetooth or phone here, but this does prove the binary loads its
@@ -48,10 +51,34 @@ jobs:
         run: |
           export HOME="$RUNNER_TEMP/home" && mkdir -p "$HOME"
           export XDG_CONFIG_HOME="$HOME/.config"
-          Xvfb :99 -screen 0 1280x900x24 &
+          Xvfb :99 -screen 0 1280x900x24 +extension GLX +extension Composite &
           export DISPLAY=:99
           sleep 2
+          convert -size 1280x900 pattern:checkerboard -scale 400% -crop 1280x900+0+0 +repage -fill coral -tint 80 "$RUNNER_TEMP/bg.png"
+          export XDG_CURRENT_DESKTOP=XFCE XFCE_PANEL_MIGRATE_DEFAULT=1
           dbus-run-session -- bash -c '
+            # A real desktop panel with a tray, see-through windows and a busy
+            # background: Bridge should come out as separate pieces of glass.
+            xfwm4 --compositor=on & sleep 2
+            xfce4-panel & sleep 4
+            hsetroot -fill "$RUNNER_TEMP/bg.png"
+            ./target/release/Bridge --panel & pid=$!
+            sleep 6
+            import -window root "$RUNNER_TEMP/bridge-linux-panel.png"
+            kill $pid; sleep 1
+            # The same as a click on the tray icon, near the top right.
+            ./target/release/Bridge --tray & pid=$!
+            sleep 4
+            item=$(busctl --user list --no-legend | grep -o "org.kde.StatusNotifierItem[^ ]*" | head -1)
+            echo "tray icon: $item"
+            busctl --user call "$item" /StatusNotifierItem org.kde.StatusNotifierItem Activate ii 1000 12
+            sleep 3
+            import -window root "$RUNNER_TEMP/bridge-linux-click.png"
+            for id in $(xwininfo -root -tree | grep "\"Bridge\"" | cut -d\" -f1); do
+              xwininfo -id $id | grep -q IsViewable && xprop -id $id _NET_WM_STATE
+            done | tee state.txt
+            grep -q SKIP_TASKBAR state.txt || { echo "the panel has a taskbar button"; exit 1; }
+            kill $pid; sleep 1
             ./target/release/Bridge & pid=$!
             sleep 12
             import -window root "$RUNNER_TEMP/bridge-linux.png"
@@ -66,7 +93,7 @@ jobs:
         if: always()
         with:
           name: Bridge-linux-screenshot
-          path: ${{ runner.temp }}/bridge-linux.png
+          path: ${{ runner.temp }}/bridge-linux*.png
       # Zipped here because artifacts lose the executable bit; the zip keeps it.
       # The font is inside the binary; its licence has to travel with it.
       - name: Package

@@ -17,17 +17,18 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
         with:
-          workspaces: windows
+          workspaces: |
+            windows
+            tunnel/.build/dumbpipe -> ../target
       - name: Build
         run: cargo build --release
       - name: Test
         run: cargo test --release
       - name: Bundle dumbpipe
-        shell: pwsh
+        shell: bash
         run: |
-          Invoke-WebRequest https://github.com/n0-computer/dumbpipe/releases/download/v0.39.0/dumbpipe-v0.39.0-windows-x86_64.zip -OutFile dp.zip
-          Expand-Archive dp.zip -DestinationPath dp
-          Copy-Item (Get-ChildItem dp -Recurse -Filter dumbpipe.exe).FullName target/release/dumbpipe.exe
+          ../tunnel/build.sh
+          cp ../tunnel/out/dumbpipe.exe target/release/
       - name: Bundle adb (Set up over USB)
         shell: pwsh
         run: |
@@ -38,6 +39,78 @@ jobs:
       - name: Font licence
         shell: pwsh
         run: Copy-Item ui/fonts/GoogleSansFlex-OFL.txt target/release/
+      # No phone or Bluetooth here, but a real Windows desktop: does the panel
+      # draw as see-through glass, and do the windows open? Look at the pictures.
+      - name: Start it and take pictures
+        shell: pwsh
+        run: |
+          Add-Type -AssemblyName System.Windows.Forms, System.Drawing
+          Add-Type @'
+          using System.Runtime.InteropServices;
+          public static class W { [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern bool SystemParametersInfo(int a, int b, string c, int d); }
+          '@
+          $b = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds
+          # A busy background, so that a blur shows.
+          $bg = New-Object System.Drawing.Bitmap $b.Width, $b.Height
+          $g = [System.Drawing.Graphics]::FromImage($bg)
+          $colors = "Coral", "SteelBlue", "Goldenrod", "SeaGreen", "White", "Orchid"
+          for ($i = 0; $i * 60 -lt $b.Width + $b.Height; $i++) {
+            $pen = New-Object System.Drawing.Pen ([System.Drawing.Color]::FromName($colors[$i % 6])), 44
+            $g.DrawLine($pen, $i * 60, 0, $i * 60 - $b.Height, $b.Height)
+          }
+          $bg.Save("$env:RUNNER_TEMP\bg.bmp", [System.Drawing.Imaging.ImageFormat]::Bmp)
+          [W]::SystemParametersInfo(20, 0, "$env:RUNNER_TEMP\bg.bmp", 3) | Out-Null
+          (New-Object -ComObject Shell.Application).MinimizeAll()
+          mkdir "$env:RUNNER_TEMP\shots" | Out-Null
+          foreach ($mode in "--panel", "--tray", "") {
+            $p = if ($mode) { Start-Process target/release/Bridge.exe -ArgumentList $mode -PassThru } else { Start-Process target/release/Bridge.exe -PassThru }
+            Start-Sleep 8
+            $shot = New-Object System.Drawing.Bitmap $b.Width, $b.Height
+            [System.Drawing.Graphics]::FromImage($shot).CopyFromScreen($b.Location, [System.Drawing.Point]::Empty, $b.Size)
+            $name = if ($mode) { $mode.Trim("-") } else { "launched" }
+            $shot.Save("$env:RUNNER_TEMP\shots\$name.png")
+            if ($p.HasExited) { Get-Content "$env:APPDATA\Bridge\Bridge.log"; throw "Bridge $mode stopped by itself" }
+            Stop-Process $p; Start-Sleep 1
+          }
+          # A real click on the tray icon, which Windows keeps in the overflow.
+          Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes
+          Add-Type 'using System.Runtime.InteropServices; public static class M { [DllImport("user32.dll")] public static extern bool SetCursorPos(int x, int y); [DllImport("user32.dll")] public static extern void mouse_event(uint f, int x, int y, uint d, System.IntPtr e); }'
+          function Find($name) {
+            $all = [System.Windows.Automation.AutomationElement]::RootElement.FindAll("Descendants", [System.Windows.Automation.Condition]::TrueCondition)
+            $all | Where-Object { $_.Current.Name -like $name -and $_.Current.ClassName -like "SystemTray*" } | Select-Object -First 1
+          }
+          function Click($e) {
+            $r = $e.Current.BoundingRectangle
+            Write-Host "clicking '$($e.Current.Name)' at $r"
+            [M]::SetCursorPos($r.X + $r.Width / 2, $r.Y + $r.Height / 2) | Out-Null; Start-Sleep -m 300
+            [M]::mouse_event(2, 0, 0, 0, 0); Start-Sleep -m 60; [M]::mouse_event(4, 0, 0, 0, 0)
+          }
+          function Shoot($name) {
+            $shot = New-Object System.Drawing.Bitmap $b.Width, $b.Height
+            [System.Drawing.Graphics]::FromImage($shot).CopyFromScreen($b.Location, [System.Drawing.Point]::Empty, $b.Size)
+            $shot.Save("$env:RUNNER_TEMP\shots\$name.png")
+          }
+          $p = Start-Process target/release/Bridge.exe -ArgumentList "--tray" -PassThru; Start-Sleep 5
+          $icon = Find "Bridge*"
+          if (-not $icon) { $more = Find "*idden*"; if ($more) { Click $more; Start-Sleep 2; Shoot "overflow" }; $icon = Find "Bridge*" }
+          if ($icon) {
+            Click $icon; Start-Sleep 2; Shoot "click"
+            # Clicking somewhere else has to close it again.
+            [M]::SetCursorPos(500, 300) | Out-Null; [M]::mouse_event(2, 0, 0, 0, 0); [M]::mouse_event(4, 0, 0, 0, 0); Start-Sleep 1; Shoot "clicked-away"
+          } else { Write-Host "couldn't find the tray icon" }
+          if ($p.HasExited) { Get-Content "$env:APPDATA\Bridge\Bridge.log"; throw "Bridge stopped by itself" }
+          Stop-Process $p
+          # As if the taskbar were on the left: only the space it takes counts.
+          Add-Type 'using System.Runtime.InteropServices; public struct R { public int l, t, r, b; } public static class A { [DllImport("user32.dll")] public static extern bool SystemParametersInfo(int a, int b, ref R c, int d); }'
+          $r = New-Object R; $r.l = 72; $r.t = 0; $r.r = $b.Width; $r.b = $b.Height
+          [A]::SystemParametersInfo(47, 0, [ref]$r, 0) | Out-Null
+          $p = Start-Process target/release/Bridge.exe -ArgumentList "--panel" -PassThru; Start-Sleep 5; Shoot "taskbar-on-the-left"; Stop-Process $p
+          Get-Content "$env:APPDATA\Bridge\Bridge.log"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: Bridge-windows-screenshots
+          path: ${{ runner.temp }}/shots/*.png
       - uses: actions/upload-artifact@v4
         with:
           name: Bridge-windows

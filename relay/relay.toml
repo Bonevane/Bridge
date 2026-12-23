@@ -1,0 +1,10 @@
+# Fly's proxy does TLS in front of this, so the relay itself speaks plain HTTP.
+http_bind_addr = "[::]:3340"
+metrics_bind_addr = "127.0.0.1:9090"
+# gate.py lets everyone in, and counts them.
+access.http.url = "http://127.0.0.1:8081/"
+
+# One device can't use up the relay: 1 MB/s is plenty for full-quality mirroring.
+[limits.client.rx]
+bytes_per_second = 1000000
+max_burst_bytes = 4000000

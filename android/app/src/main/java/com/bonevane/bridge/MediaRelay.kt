@@ -1,12 +1,18 @@
 package com.bonevane.bridge
 
+import android.content.BroadcastReceiver
 import android.content.ComponentName
 import android.content.Context
+import android.content.Intent
+import android.content.IntentFilter
 import android.graphics.Bitmap
+import android.media.AudioManager
 import android.media.MediaMetadata
+import android.media.VolumeProvider
 import android.media.session.MediaController
 import android.media.session.MediaSessionManager
 import android.media.session.PlaybackState
+import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import java.util.concurrent.CopyOnWriteArrayList
@@ -21,6 +27,7 @@ import java.util.concurrent.CopyOnWriteArrayList
  *
  * Sent as one tab-separated line of key=value pairs (titles have spaces):
  *   state=playing  app=Spotify  pkg=…  title=…  artist=…  album=…
+ *   vol=<step>  volmax=<steps> (left out when it can't be changed)
  *   pos=<ms>  dur=<ms>  at=<epoch ms when pos was true>  art=<key>
  * "state=none" when nothing is playing. The receiver moves the position
  * along by itself between updates, so nothing is sent while a song plays.
@@ -57,14 +64,56 @@ object MediaRelay {
     private val callback = object : MediaController.Callback() {
         override fun onPlaybackStateChanged(state: PlaybackState?) = publish()
         override fun onMetadataChanged(metadata: MediaMetadata?) = publish()
+        /** The volume of a speaker it's casting to. The phone's own comes with [volumeChanged]. */
+        override fun onAudioInfoChanged(info: MediaController.PlaybackInfo) = publish()
         override fun onSessionDestroyed() {
             controller = null
             manager?.let { m -> component?.let { pick(runCatching { m.getActiveSessions(it) }.getOrDefault(emptyList())) } }
         }
     }
 
+    /** The volume keys, or another app. Not in the SDK by name, but sent by every Android. */
+    private val volumeChanged = object : BroadcastReceiver() {
+        override fun onReceive(context: Context, intent: Intent) {
+            if (intent.getIntExtra("android.media.EXTRA_VOLUME_STREAM_TYPE", -1) == AudioManager.STREAM_MUSIC) publish()
+        }
+    }
+    private var audio: AudioManager? = null
+
+    /** Whether the music comes out of something else, such as a cast speaker, with a volume of its own. */
+    private fun remote(c: MediaController) = c.playbackInfo?.playbackType == MediaController.PlaybackInfo.PLAYBACK_TYPE_REMOTE
+
+    /** The volume that turning the slider would change, as step to steps; null if it can't. */
+    private fun volume(c: MediaController): Pair<Int, Int>? {
+        val (now, max) = if (remote(c)) {
+            val info = c.playbackInfo ?: return null
+            if (info.volumeControl != VolumeProvider.VOLUME_CONTROL_ABSOLUTE) return null
+            info.currentVolume to info.maxVolume
+        } else {
+            val a = audio ?: return null
+            if (a.isVolumeFixed) return null
+            a.getStreamVolume(AudioManager.STREAM_MUSIC) to a.getStreamMaxVolume(AudioManager.STREAM_MUSIC)
+        }
+        return if (max > 0) now.coerceIn(0, max) to max else null
+    }
+
+    private fun setVolume(c: MediaController, step: Int) {
+        val max = volume(c)?.second ?: return
+        // 0: without the volume slider popping up on the phone.
+        if (remote(c)) c.setVolumeTo(step.coerceIn(0, max), 0)
+        else runCatching { audio?.setStreamVolume(AudioManager.STREAM_MUSIC, step.coerceIn(0, max), 0) }
+            .onFailure { TunnelState.log("Volume: ${it.message}") }
+    }
+
     fun start(ctx: Context) {
         main.post {
+            if (audio == null) {
+                audio = ctx.getSystemService(AudioManager::class.java)
+                val filter = IntentFilter("android.media.VOLUME_CHANGED_ACTION")
+                val app = ctx.applicationContext
+                if (Build.VERSION.SDK_INT >= 33) app.registerReceiver(volumeChanged, filter, Context.RECEIVER_NOT_EXPORTED)
+                else app.registerReceiver(volumeChanged, filter)
+            }
             val m = ctx.getSystemService(MediaSessionManager::class.java) ?: return@post
             val c = ComponentName(ctx, NotificationService::class.java)
             manager = m; component = c
@@ -81,6 +130,8 @@ object MediaRelay {
             controller?.unregisterCallback(callback)
             controller = null
             manager = null
+            if (audio != null) runCatching { AppContext.value.unregisterReceiver(volumeChanged) }
+            audio = null
         }
     }
 
@@ -120,10 +171,13 @@ object MediaRelay {
             val pos = if (playing && state.lastPositionUpdateTime > 0)
                 state.position + ((elapsedNow - state.lastPositionUpdateTime) * state.playbackSpeed).toLong()
             else state.position
-            listOf(
+            val volume = volume(c)
+            listOfNotNull(
                 "state=${if (playing) "playing" else "paused"}",
                 "app=${clean(app)}", "pkg=${c.packageName}",
                 "title=$title", "artist=$artist", "album=$album",
+                // Before pos: what comes after it doesn't count as news below.
+                volume?.let { "vol=${it.first}\tvolmax=${it.second}" },
                 "pos=${pos.coerceAtLeast(0)}",
                 "dur=${meta.getLong(MediaMetadata.METADATA_KEY_DURATION).coerceAtLeast(0)}",
                 "at=${System.currentTimeMillis()}",
@@ -201,7 +255,7 @@ object MediaRelay {
         IntArray(256).also { tiny.getPixels(it, 0, 16, 0, 0, 16, 16) }.contentHashCode()
     }.getOrDefault(0)
 
-    /** "media play|pause|toggle|next|prev|seek <ms>" from a computer. */
+    /** "media play|pause|toggle|next|prev|seek <ms>|volume <step>" from a computer. */
     fun command(args: String) {
         main.post {
             val c = controller
@@ -210,6 +264,10 @@ object MediaRelay {
                 return@post
             }
             val words = args.trim().split(' ')
+            if (words.first() == "volume") {        // many a second while it's dragged: not logged
+                words.getOrNull(1)?.toIntOrNull()?.let { setVolume(c, it) }
+                return@post
+            }
             when (words.firstOrNull()) {
                 "play" -> t.play()
                 "pause" -> t.pause()
@@ -218,9 +276,8 @@ object MediaRelay {
                 "prev" -> t.skipToPrevious()
                 "seek" -> words.getOrNull(1)?.toLongOrNull()?.let { t.seekTo(it) }
             }
-            val remote = c.playbackInfo?.playbackType == MediaController.PlaybackInfo.PLAYBACK_TYPE_REMOTE
             TunnelState.log("Media: ${words.firstOrNull()} sent to ${c.packageName} " +
-                "(its state ${c.playbackState?.state}, ${if (remote) "playing on another device" else "playing on this phone"})")
+                "(its state ${c.playbackState?.state}, ${if (remote(c)) "playing on another device" else "playing on this phone"})")
         }
     }
 }

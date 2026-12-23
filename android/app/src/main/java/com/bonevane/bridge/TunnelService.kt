@@ -183,8 +183,18 @@ class TunnelService : Service() {
             // Mac asked for a particular state.
             val on = if (intent.hasExtra(EXTRA_ON)) intent.getBooleanExtra(EXTRA_ON, true)
                      else !TunnelState.tunnelOn
-            if (intent.getBooleanExtra(EXTRA_REMEMBER, true)) Prefs.setTunnelEnabled(this, on)
-            if (on) startTunnel() else stopTunnel()
+            val chosen = intent.getBooleanExtra(EXTRA_REMEMBER, true)
+            if (chosen) Prefs.setTunnelEnabled(this, on)
+            if (chosen && TunnelState.mirroring) {
+                // The session needs the tunnel either way; if it's Nearby now,
+                // settleTunnelAfterSession closes it afterwards.
+                TunnelState.log("${if (on) "Anywhere" else "Nearby"} from now on; the session goes on")
+                ble?.sendStatus()
+            } else if (on) {
+                val already = tunnelActive
+                startTunnel()
+                if (already) ble?.sendStatus()      // the mode may be news to the computers
+            } else stopTunnel()
         }
         return START_STICKY
     }
@@ -238,7 +248,7 @@ class TunnelService : Service() {
         // (a running service's notification stays visible), so it's gone.
         runCatching { nm.deleteNotificationChannel(QUIET_CHANNEL_ID) }
         val mirroring = TunnelState.mirroring
-        val mode = if (TunnelState.tunnelOn) "Anywhere" else "Nearby"
+        val mode = if (Prefs.tunnelEnabled(this)) "Anywhere" else "Nearby"
         val linked = TunnelState.linkedComputers
         val title = if (mirroring) "Your screen is being shared" else "Bridge · $mode"
         val text = when {

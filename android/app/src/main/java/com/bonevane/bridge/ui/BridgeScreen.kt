@@ -155,7 +155,9 @@ fun BridgeScreen(actions: Actions, version: String, accessItems: List<Access>) {
     }
     val mode = when {
         !TunnelState.running -> Mode.OFF
-        TunnelState.tunnelOn -> Mode.ANYWHERE
+        // The one that was chosen, as the computers show it. Not whether the tunnel
+        // is up: mirroring from Nearby brings it up too, for as long as it lasts.
+        Prefs.tunnelEnabled(context) -> Mode.ANYWHERE
         else -> Mode.NEARBY
     }
     val helper = rememberHelper(tick, mode)
@@ -355,7 +357,7 @@ private fun ModeCard(tick: Int, mode: Mode, helper: HelperState, actions: Action
     }
 
     val linked = TunnelState.linkedComputers.isNotEmpty()
-    val inTouch = linked || (mode == Mode.ANYWHERE && TunnelState.openStreams.get() > 0)
+    val inTouch = linked || (TunnelState.tunnelOn && TunnelState.openStreams.get() > 0)
     val broken = Prefs.keyLost(context) || !Prefs.setupDone(context)
     val notifications = when {
         mode == Mode.OFF || !NotificationRelay.hasAccess(context) -> Working.NO
@@ -373,7 +375,7 @@ private fun ModeCard(tick: Int, mode: Mode, helper: HelperState, actions: Action
     val mirror = when {
         mirroring -> Working.YES
         mode == Mode.OFF || broken -> Working.NO
-        linked || (mode == Mode.ANYWHERE && TunnelState.ready) -> Working.YES
+        linked || (TunnelState.tunnelOn && TunnelState.ready) -> Working.YES
         else -> Working.WAITING
     }
 

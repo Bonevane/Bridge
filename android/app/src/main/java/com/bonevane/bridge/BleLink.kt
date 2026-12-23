@@ -819,7 +819,11 @@ class BleLink(private val context: Context) {
                     TunnelState.log("Mac asked for the tunnel over Bluetooth")
                     TunnelService.setTunnel(context, true, remember = false)
                 }
-                "tunnel off" -> {
+                // A computer closing what it opened for a session. Not when Anywhere
+                // was chosen since: then the tunnel is there to stay.
+                "tunnel off" -> if (Prefs.tunnelEnabled(context)) {
+                    TunnelState.log("A computer is done with the tunnel; it stays on (Anywhere)")
+                } else {
                     TunnelState.log("Mac turned the tunnel off over Bluetooth")
                     TunnelService.setTunnel(context, false, remember = false)
                 }

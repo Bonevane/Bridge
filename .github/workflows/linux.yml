@@ -44,7 +44,10 @@ jobs:
           ../tunnel/build.sh
           cp ../tunnel/out/dumbpipe target/release/
           curl -fsSL -o pt.zip https://dl.google.com/android/repository/platform-tools-latest-linux.zip
-          unzip -q -j pt.zip platform-tools/adb -d target/release
+          unzip -q -j pt.zip platform-tools/adb platform-tools/NOTICE.txt -d target/release
+          mv target/release/NOTICE.txt target/release/adb-NOTICE.txt
+          cp ../LICENSE target/release/Bridge-LICENSE.txt
+          cp ../NOTICE target/release/Bridge-NOTICE.txt
       # No Bluetooth or phone here, but this does prove the binary loads its
       # libraries, opens a window, and keeps running.
       - name: Start it
@@ -99,7 +102,11 @@ jobs:
       - name: Package
         run: |
           version=$(grep -m1 '^version' Cargo.toml | cut -d'"' -f2)
-          zip -j "Bridge-$version-linux-x86_64.zip" target/release/Bridge target/release/dumbpipe target/release/adb ui/fonts/GoogleSansFlex-OFL.txt
+          zip -j "Bridge-$version-linux-x86_64.zip" target/release/Bridge target/release/dumbpipe target/release/adb ui/fonts/GoogleSansFlex-OFL.txt target/release/*-LICENSE.txt target/release/*-NOTICE.txt
+          # Only what was packed, in a folder of its own, still has to find its libraries.
+          mkdir /tmp/packed && unzip -q Bridge-*.zip -d /tmp/packed && ls -l /tmp/packed
+          for f in Bridge dumbpipe adb; do test -x /tmp/packed/$f; ! ldd /tmp/packed/$f 2>&1 | grep 'not found'; done
+          /tmp/packed/dumbpipe --version; /tmp/packed/adb version
       - uses: actions/upload-artifact@v4
         with:
           name: Bridge-linux

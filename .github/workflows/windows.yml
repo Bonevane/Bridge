@@ -35,10 +35,24 @@ jobs:
           Invoke-WebRequest https://dl.google.com/android/repository/platform-tools-latest-windows.zip -OutFile pt.zip
           Expand-Archive pt.zip -DestinationPath pt
           foreach ($f in "adb.exe", "AdbWinApi.dll", "AdbWinUsbApi.dll") { Copy-Item pt/platform-tools/$f target/release/$f }
-      # The font is inside Bridge.exe; its licence has to travel with it.
-      - name: Font licence
+          Copy-Item pt/platform-tools/NOTICE.txt target/release/adb-NOTICE.txt
+      # Bridge.exe and dumbpipe.exe need Microsoft's C++ runtime, which a fresh
+      # Windows doesn't have. Microsoft allows shipping these files beside a program.
+      - name: Bundle the C++ runtime
         shell: pwsh
-        run: Copy-Item ui/fonts/GoogleSansFlex-OFL.txt target/release/
+        run: |
+          $vs = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -property installationPath
+          $crt = Get-ChildItem "$vs\VC\Redist\MSVC\*\x64\Microsoft.VC*.CRT" -Directory | Sort-Object FullName | Select-Object -Last 1
+          Write-Host "from $crt"
+          foreach ($f in "vcruntime140.dll", "vcruntime140_1.dll", "msvcp140.dll") { Copy-Item "$($crt.FullName)\$f" target/release/$f -ErrorAction Stop }
+      # The font is inside Bridge.exe; its licence has to travel with it. No plain
+      # "LICENSE": updates replace files by name, and the folder may be Downloads.
+      - name: Licences
+        shell: pwsh
+        run: |
+          Copy-Item ui/fonts/GoogleSansFlex-OFL.txt target/release/
+          Copy-Item ../LICENSE target/release/Bridge-LICENSE.txt
+          Copy-Item ../NOTICE target/release/Bridge-NOTICE.txt
       # No phone or Bluetooth here, but a real Windows desktop: does the panel
       # draw as see-through glass, and do the windows open? Look at the pictures.
       - name: Start it and take pictures
@@ -91,6 +105,13 @@ jobs:
             $shot.Save("$env:RUNNER_TEMP\shots\$name.png")
           }
           $p = Start-Process target/release/Bridge.exe -ArgumentList "--tray" -PassThru; Start-Sleep 5
+          # This machine has the C++ runtime installed; ours must be the one in use.
+          $here = (Resolve-Path target/release).Path
+          foreach ($f in "vcruntime140.dll", "msvcp140.dll") {
+            $m = $p.Modules | Where-Object { $_.ModuleName -eq $f }
+            Write-Host "$f from $($m.FileName)"
+            if (-not $m.FileName -or -not $m.FileName.StartsWith($here, "OrdinalIgnoreCase")) { throw "$f isn't the bundled one" }
+          }
           $icon = Find "Bridge*"
           if (-not $icon) { $more = Find "*idden*"; if ($more) { Click $more; Start-Sleep 2; Shoot "overflow" }; $icon = Find "Bridge*" }
           if ($icon) {
@@ -120,4 +141,10 @@ jobs:
             windows/target/release/adb.exe
             windows/target/release/AdbWinApi.dll
             windows/target/release/AdbWinUsbApi.dll
+            windows/target/release/vcruntime140.dll
+            windows/target/release/vcruntime140_1.dll
+            windows/target/release/msvcp140.dll
             windows/target/release/GoogleSansFlex-OFL.txt
+            windows/target/release/Bridge-LICENSE.txt
+            windows/target/release/Bridge-NOTICE.txt
+            windows/target/release/adb-NOTICE.txt

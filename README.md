@@ -75,7 +75,7 @@ Bridge treats it as a **connectivity and privilege problem**, rather than a scre
 | **Idle, Keep ready off**  | USB debugging off. Banking apps see a normal phone.                                                        |
 | **Bootstrap (~1 s)**      | Wireless debugging on a random port, only on Wi-Fi networks you approved, gated by adbd's key check.       |
 | **During a session**      | No ADB listener on any interface. adbd is USB-only; the daemon and proxy bind to loopback.                 |
-| **Over the internet**     | Only someone holding the ticket *and* the pairing secret. End-to-end encrypted QUIC; relays forward ciphertext. |
+| **Over the internet**     | Only someone holding the ticket *and* the pairing secret. End-to-end encrypted QUIC; relays forward ciphertext. Bridge's own relay counts how many phones use it each day, by a scrambled form of their key, and keeps no names or addresses. |
 | **On the phone itself**   | Other apps can reach the loopback ports, but every connection must open with the pairing secret or is refused. Bridge's app and its helper prove the secret to each other before either says anything, so another app can't pretend to be one of them. |
 | **Over Bluetooth**        | The link is verified with an HMAC challenge in both directions before anything is sent. The Mac uses a bonded, link-encrypted channel; Windows and Linux use an unbonded one with AES-GCM on top, keyed from the pairing secret and both handshake nonces. |
 | **On the computer**       | Ticket and secret live in the Keychain on the Mac and under DPAPI on Windows, and in the keyring on Linux (or a file only you can read). Another local process that finds the tunnel port has no secret and gets `ERR unauthorized`. |
@@ -123,8 +123,8 @@ Jetpack Compose on the phone, SwiftUI on the Mac, Rust and Slint on Windows and 
 ### Install a release
 
 1. **Phone:** download `Bridge-<version>.apk` from [Releases](https://github.com/Bonevane/Bridge/releases) and open it (allow installs from your browser when asked). Requires Android 11+ and an arm64 phone, i.e. anything from the last several years.
-2. **Mac:** download `Bridge-<version>.dmg`, open it and drag Bridge onto Applications. Everything it needs is inside the bundle.
-   **Windows:** download `Bridge-<version>-windows.zip` and unzip it anywhere. Keep the files together.
+2. **Mac (Apple Silicon):** download `Bridge-<version>.dmg`, open it and drag Bridge onto Applications. Everything it needs is inside the bundle. It isn't notarized by Apple, so macOS stops it the first time: open it once, then click **Open Anyway** in System Settings → Privacy & Security.
+   **Windows:** download `Bridge-<version>-windows.zip` and unzip it anywhere. Keep the files together. If SmartScreen stops it, click **More info → Run anyway**.
 
    **Linux (alpha, x86_64):** download `Bridge-<version>-linux-x86_64.zip`, unzip it anywhere and run `Bridge`, keeping the files together. It adds itself to your app menu. Needs BlueZ and, on X11, `libxkbcommon-x11`, which nearly every desktop has. GNOME shows no tray icon without the AppIndicator extension, and only KDE's notifications have a Reply box. **Not yet tested with a real phone:** reports are welcome.
 3. **Set up, once:** on the phone, allow the permissions Bridge asks for and turn on Developer options → USB debugging. On the computer, click Bridge's icon (menu bar or tray) → **Set Up Your Phone**, plug the phone in, and accept "Allow USB debugging" with *Always allow*. That's the only time you need the cable. Unplug and click **Mirror Phone.** The first time on each Wi-Fi network Android asks "Allow wireless debugging on this network?"; tick *Always allow*.

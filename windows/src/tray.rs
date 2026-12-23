@@ -1,8 +1,10 @@
-//! The tray icon: left-click shows the window; the menu has Open, Settings and Quit.
+//! The tray icon. A click opens the panel above it; a right click has a small
+//! menu: Open, About, Quit.
 
 use tray_icon::menu::{Menu, MenuEvent, MenuItem, PredefinedMenuItem};
-use tray_icon::{MouseButton, TrayIcon, TrayIconBuilder, TrayIconEvent};
+use tray_icon::{MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
 
+use crate::event::tray;
 pub use crate::event::TrayAction;
 
 /// Windows always has a tray; on Linux it depends on the desktop.
@@ -18,43 +20,38 @@ fn icon() -> tray_icon::Icon {
 }
 
 pub struct Tray {
-    show: MenuItem,
-    settings: MenuItem,
-    quit: MenuItem,
     _icon: TrayIcon,
 }
 
 impl Tray {
     pub fn new() -> Tray {
         let menu = Menu::new();
-        let show = MenuItem::new("Open Bridge", true, None);
-        let settings = MenuItem::new("Settings…", true, None);
+        let open = MenuItem::new("Open Bridge", true, None);
+        let about = MenuItem::new("About Bridge", true, None);
         let quit = MenuItem::new("Quit Bridge", true, None);
-        let _ = menu.append_items(&[&show, &settings, &PredefinedMenuItem::separator(), &quit]);
+        let _ = menu.append_items(&[&open, &about, &PredefinedMenuItem::separator(), &quit]);
+        let (open, about, quit) = (open.id().clone(), about.id().clone(), quit.id().clone());
+        MenuEvent::set_event_handler(Some(move |e: MenuEvent| {
+            if e.id == open {
+                tray(TrayAction::Open);
+            } else if e.id == about {
+                tray(TrayAction::About);
+            } else if e.id == quit {
+                tray(TrayAction::Quit);
+            }
+        }));
+        TrayIconEvent::set_event_handler(Some(|e: TrayIconEvent| {
+            if let TrayIconEvent::Click { button: MouseButton::Left, button_state: MouseButtonState::Up, rect, .. } = e {
+                tray(TrayAction::Icon(rect.position.x as i32, rect.position.y as i32, rect.size.width as i32, rect.size.height as i32));
+            }
+        }));
         let _icon = TrayIconBuilder::new()
             .with_menu(Box::new(menu))
+            .with_menu_on_left_click(false)
             .with_tooltip("Bridge")
             .with_icon(icon())
             .build()
             .expect("tray icon");
-        Tray { show, settings, quit, _icon }
-    }
-
-    pub fn poll(&self) -> Option<TrayAction> {
-        while let Ok(e) = MenuEvent::receiver().try_recv() {
-            if e.id == self.show.id() {
-                return Some(TrayAction::Open);
-            } else if e.id == self.settings.id() {
-                return Some(TrayAction::Settings);
-            } else if e.id == self.quit.id() {
-                return Some(TrayAction::Quit);
-            }
-        }
-        while let Ok(e) = TrayIconEvent::receiver().try_recv() {
-            if let TrayIconEvent::Click { button: MouseButton::Left, .. } = e {
-                return Some(TrayAction::Open);
-            }
-        }
-        None
+        Tray { _icon }
     }
 }

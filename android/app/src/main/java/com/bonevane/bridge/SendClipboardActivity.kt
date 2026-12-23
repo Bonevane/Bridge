@@ -38,6 +38,9 @@ class SendClipboardActivity : Activity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        val files = SharedFiles.urisIn(intent)
+        if (files.isNotEmpty()) { handled = true; shareFiles(files); return }
+        if (intent?.action == Intent.ACTION_SEND_MULTIPLE) { toast("Nothing Bridge can send"); finish(); return }
         // Shared text arrives directly, so it needs no clipboard read or focus.
         if (intent?.action == Intent.ACTION_SEND) {
             val text = intent.getCharSequenceExtra(Intent.EXTRA_TEXT)?.toString()
@@ -57,6 +60,37 @@ class SendClipboardActivity : Activity() {
         val clip = getSystemService(ClipboardManager::class.java).primaryClip
         val text = clip?.takeIf { it.itemCount > 0 }?.getItemAt(0)?.coerceToText(this)?.toString()
         finishAfter(text)
+    }
+
+    /** Photos, videos, any files: to the linked computer, or the one you pick if there are two. */
+    private fun shareFiles(files: List<android.net.Uri>) {
+        val computers = TunnelState.linkedComputers
+        if (computers.size < 2) { handOver(files, computers.firstOrNull()); return }
+        android.app.AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
+            .setTitle(if (files.size == 1) "Send file to" else "Send ${files.size} files to")
+            .setItems(computers.toTypedArray()) { _, i -> handOver(files, computers[i]) }
+            .setOnCancelListener { finish() }
+            .show()
+    }
+
+    /** The service holds on to the permission to read them; this activity is about to go. */
+    private fun handOver(files: List<android.net.Uri>, computer: String?) {
+        val clip = android.content.ClipData.newRawUri("Bridge", files.first())
+        files.drop(1).forEach { clip.addItem(android.content.ClipData.Item(it)) }
+        val sent = runCatching {
+            startForegroundService(Intent(this, TunnelService::class.java)
+                .setAction(TunnelService.ACTION_SHARE)
+                .putExtra(TunnelService.EXTRA_COMPUTER, computer)
+                .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                .apply { clipData = clip })
+        }
+        toast(when {
+            sent.isFailure -> "Android didn't let Bridge read that"
+            computer == null -> "Will send when your computer is near"
+            else -> "Sending to $computer"
+        })
+        finish()
+        overridePendingTransition(0, 0)
     }
 
     private fun finishAfter(text: String?) {

@@ -1,0 +1,210 @@
+// The phone's screen (or one of its apps) in a window.
+import { Theme, Icon, Label, Muted, LinearProgress } from "theme.slint";
+
+// One button of the phone window's bar; names itself on hover, to the left
+// (over the picture, where there's room).
+component BarButton inherits Rectangle {
+    in property <image> source;
+    in property <string> hint;
+    out property <bool> hovered: area.has-hover;
+    callback clicked();
+    width: 44px;
+    height: 32px;
+    Rectangle {
+        x: 6px; width: 32px; height: 32px; border-radius: 16px;
+        background: area.pressed ? Theme.surface-highest : area.has-hover ? Theme.surface-high : transparent;
+        Icon { source: root.source; tint: Theme.on-surface; width: 20px; height: 20px; x: 6px; y: 6px; }
+    }
+    area := TouchArea { clicked => { root.clicked(); } }
+    if area.has-hover : Rectangle {
+        x: -self.width - 4px;
+        y: (parent.height - self.height) / 2;
+        width: label.preferred-width + 16px;
+        height: 24px;
+        border-radius: 6px;
+        background: Theme.on-surface;
+        label := Text { text: root.hint; color: Theme.background; font-family: Theme.font; font-size: 11px; vertical-alignment: center; horizontal-alignment: center; }
+    }
+}
+
+component BarGap inherits Rectangle {
+    height: 9px;
+    Rectangle { x: 13px; width: 18px; height: 1px; y: 4px; background: Theme.surface-highest; }
+}
+
+// The phone's screen. Fills the window, keeps its aspect; every pointer and
+// key event goes to the phone as a scrcpy control message (see scrcpy.rs).
+export component MirrorWindow inherits Window {
+    in-out property <string> phone-name: "Phone";
+    title: root.phone-name;
+    icon: @image-url("../assets/icon-256.png");
+    // One app on a screen of its own, not the phone's screen.
+    in-out property <bool> app-window: false;
+    // The phone went away and Bridge is trying to get it back.
+    in-out property <bool> reconnecting: false;
+    // A short message over the picture; empty hides it.
+    in-out property <string> note: "";
+    callback cancel-transfer();
+    background: black;
+    in-out property <image> frame;
+    in-out property <length> video-width: 1080px;
+    in-out property <length> video-height: 2400px;
+    preferred-height: 820px;
+    preferred-width: 820px * video-width / video-height + root.bar-width;
+
+    // Back, Home, volume…: a slim bar to the right of the picture, never over
+    // it. Faint until the pointer moves in the window (Rust sets bar-awake).
+    property <length> bar-width: 44px;
+    in-out property <bool> bar-awake: true;
+    callback bar(string);
+
+    callback pointer(int, int, int, int);
+    callback scroll(int, int, float, float);
+    callback key(string, int, bool);
+
+    // A file being sent or fetched: shown as a bar over the bottom of the picture.
+    in-out property <bool> transfer-visible: false;
+    in-out property <string> transfer-text: "";
+    in-out property <float> transfer-progress: 0;
+
+    property <length> area-width: root.width - root.bar-width;
+    property <float> scale: min(root.area-width / root.video-width, root.height / root.video-height);
+    property <length> shown-w: root.video-width * scale;
+    property <length> shown-h: root.video-height * scale;
+    property <length> off-x: (root.area-width - shown-w) / 2;
+    property <length> off-y: (root.height - shown-h) / 2;
+    pure function px(x: length) -> int { return (x - off-x) / scale / 1px; }
+    pure function py(y: length) -> int { return (y - off-y) / scale / 1px; }
+
+    Image {
+        source: root.frame;
+        image-fit: contain;
+        x: 0;
+        width: root.area-width;
+        height: 100%;
+        image-rendering: smooth;
+    }
+
+    focus := FocusScope {
+        x: 0;
+        width: root.area-width;
+        key-pressed(event) => {
+            root.key(event.text, (event.modifiers.control ? 1 : 0) + (event.modifiers.shift ? 2 : 0) + (event.modifiers.alt ? 4 : 0), true);
+            accept
+        }
+        key-released(event) => {
+            root.key(event.text, (event.modifiers.control ? 1 : 0) + (event.modifiers.shift ? 2 : 0) + (event.modifiers.alt ? 4 : 0), false);
+            accept
+        }
+        TouchArea {
+            mouse-cursor: default;
+            pointer-event(e) => {
+                focus.focus();
+                if (e.kind == PointerEventKind.down) {
+                    root.pointer(px(self.mouse-x), py(self.mouse-y), 0, e.button == PointerEventButton.right ? 1 : 0);
+                } else if (e.kind == PointerEventKind.up) {
+                    root.pointer(px(self.mouse-x), py(self.mouse-y), 1, e.button == PointerEventButton.right ? 1 : 0);
+                } else if (e.kind == PointerEventKind.move) {
+                    root.pointer(px(self.mouse-x), py(self.mouse-y), self.pressed ? 2 : 3, 0);
+                }
+            }
+            scroll-event(e) => {
+                root.scroll(px(self.mouse-x), py(self.mouse-y), e.delta-x / 1px, e.delta-y / 1px);
+                accept
+            }
+        }
+    }
+
+    if root.transfer-visible : Rectangle {
+        x: 12px;
+        y: root.height - self.height - 12px;
+        width: root.area-width - 24px;
+        height: 54px;
+        border-radius: 16px;
+        background: #000000cc;
+        VerticalLayout {
+            padding: 12px;
+            spacing: 6px;
+            HorizontalLayout {
+                spacing: 8px;
+                Text { text: root.transfer-text; color: white; font-size: 12px; overflow: elide; horizontal-stretch: 1; }
+                if root.transfer-progress < 1 : Text {
+                    text: "Cancel"; color: white; font-size: 12px; font-weight: 700;
+                    TouchArea { mouse-cursor: MouseCursor.pointer; clicked => { root.cancel-transfer(); } }
+                }
+            }
+            if root.transfer-progress < 1 : LinearProgress { value: root.transfer-progress; }
+        }
+    }
+
+    // Reconnecting: the last picture, dimmed, with what's going on. Clicks
+    // would go nowhere, so they stop here.
+    if root.reconnecting : Rectangle {
+        x: 0;
+        width: root.area-width;
+        height: root.height;
+        background: #000000a0;
+        TouchArea {}
+        Rectangle {
+            width: min(parent.width - 24px, 260px);
+            height: box.preferred-height;
+            border-radius: 20px;
+            background: Theme.surface;
+            box := VerticalLayout {
+                padding: 20px;
+                spacing: 6px;
+                Label { text: "Reconnecting…"; font-size: 15px; font-weight: 700; horizontal-alignment: center; }
+                Muted { text: "Close this window to stop."; horizontal-alignment: center; }
+            }
+        }
+    }
+    if root.note != "" && !root.reconnecting : Rectangle {
+        x: (root.area-width - self.width) / 2;
+        y: 16px;
+        width: min(root.area-width - 24px, note-text.preferred-width + 32px);
+        height: note-text.preferred-height + 20px;
+        border-radius: 16px;
+        background: #000000cc;
+        note-text := Text { x: 16px; width: parent.width - 32px; text: root.note; color: white; font-size: 12px; wrap: word-wrap; horizontal-alignment: center; vertical-alignment: center; }
+    }
+
+    // An app's own window needs only Back.
+    if root.app-window : Rectangle {
+        x: root.area-width;
+        width: root.bar-width;
+        height: root.height;
+        background: Theme.background;
+        VerticalLayout {
+            alignment: center;
+            BarButton { source: @image-url("icons/back.svg"); hint: "Back · Ctrl+B"; clicked => { root.bar("back"); } }
+        }
+    }
+
+    Rectangle {
+        visible: !root.app-window;
+        x: root.area-width;
+        width: root.bar-width;
+        height: root.height;
+        background: Theme.background;
+        opacity: root.bar-awake || b1.hovered || b2.hovered || b3.hovered || b4.hovered || b5.hovered || b6.hovered || b7.hovered || b8.hovered || b9.hovered || b10.hovered || b11.hovered ? 1 : 0.3;
+        animate opacity { duration: 300ms; }
+        VerticalLayout {
+            alignment: center;
+            spacing: 4px;
+            b1 := BarButton { source: @image-url("icons/back.svg"); hint: "Back · Ctrl+B"; clicked => { root.bar("back"); } }
+            b2 := BarButton { source: @image-url("icons/home.svg"); hint: "Home · Ctrl+H"; clicked => { root.bar("home"); } }
+            b3 := BarButton { source: @image-url("icons/recents.svg"); hint: "Recent apps · Ctrl+R"; clicked => { root.bar("recents"); } }
+            BarGap {}
+            b4 := BarButton { source: @image-url("icons/volume-up.svg"); hint: "Volume up"; clicked => { root.bar("volume-up"); } }
+            b5 := BarButton { source: @image-url("icons/volume-down.svg"); hint: "Volume down"; clicked => { root.bar("volume-down"); } }
+            BarGap {}
+            b6 := BarButton { source: @image-url("icons/rotate.svg"); hint: "Rotate"; clicked => { root.bar("rotate"); } }
+            b7 := BarButton { source: @image-url("icons/screenshot.svg"); hint: "Screenshot"; clicked => { root.bar("screenshot"); } }
+            b8 := BarButton { source: @image-url("icons/bell.svg"); hint: "Notifications · Ctrl+N"; clicked => { root.bar("notifications"); } }
+            b9 := BarButton { source: @image-url("icons/folder.svg"); hint: "Files"; clicked => { root.bar("files"); } }
+            BarGap {}
+            b10 := BarButton { source: @image-url("icons/power.svg"); hint: "Lock or wake · Ctrl+P"; clicked => { root.bar("power"); } }
+            b11 := BarButton { source: @image-url("icons/monitor.svg"); hint: "Phone's screen off · Ctrl+O"; clicked => { root.bar("screen-off"); } }
+        }
+    }
+}

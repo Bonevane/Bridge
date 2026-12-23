@@ -22,34 +22,44 @@ pub struct PhoneIssue {
 }
 
 impl PhoneIssue {
+    /// The same in one short line, for the panel.
+    pub fn short(&self) -> String {
+        match self.kind.as_str() {
+            "keylost" | "nogrant" => "Permission lost. Plug the phone in once to fix it.".into(),
+            "keyexp" | "keycheck" => self.title.replace("Bridge's permission on the phone", "The phone's permission"),
+            "nolistener" => "Notifications stopped. Open Bridge on the phone to fix it.".into(),
+            _ => self.title.clone(),
+        }
+    }
+
     /// It stops something working, or is about to: worth a notification.
-    fn worth_notifying(&self) -> bool { self.error || self.kind == "keyexp" || self.kind == "keycheck" }
+    pub fn worth_notifying(&self) -> bool { self.error || self.kind == "keyexp" || self.kind == "keycheck" }
 }
 
 pub fn phone_issue(code: &str) -> Option<PhoneIssue> {
     let (kind, arg) = code.split_once(':').map(|(k, a)| (k, a.parse::<i64>().ok())).unwrap_or((code, None));
     let (title, detail, error, action): (String, &'static str, bool, &'static str) = match kind {
         "keylost" => ("The phone lost Bridge's debugging permission".into(),
-            "Mirroring and Phone files can't start. Plug the phone in and use Set up over USB, then tap Always allow on the phone.", true, "usb"),
+            "Plug it in once, use Set Up Over USB and tap Always allow on the phone.", true, "usb"),
         "nogrant" => ("The phone can't switch USB debugging".into(),
-            "Bridge's permission on the phone is gone, usually after reinstalling it. Plug the phone in and use Set up over USB.", true, "usb"),
+            "Usually after reinstalling Bridge on it. Plug it in once and use Set Up Over USB.", true, "usb"),
         // -1: probably lapsed already; 0: today; N: in N+1 days.
         "keyexp" => (match arg {
                 Some(d) if d > 0 => format!("Bridge's permission on the phone expires in {} days", d + 1),
                 Some(d) if d < 0 => "Bridge's permission on the phone may have expired".into(),
                 _ => "Bridge's permission on the phone expires today".into(),
             },
-            "Android forgets permissions that go unused. The phone renews it by itself on Wi-Fi it knows; Renew now does it straight away.", false, "renew"),
-        "keycheck" => ("The phone needs to check Bridge's permission".into(),
-            "Android forgets debugging permissions that go unused. With the phone on its usual Wi-Fi, click Renew now (or tap Check now on the phone); after that it keeps it fresh by itself.", false, "renew"),
+            "The phone renews it by itself on Wi-Fi it knows. Renew Now does it straight away.", false, "renew"),
+        "keycheck" => ("Bridge's permission on the phone needs a check".into(),
+            "With the phone on its usual Wi-Fi, click Renew Now. After that it keeps itself fresh.", false, "renew"),
         "nolistener" => ("The phone isn't sending notifications".into(),
-            "Notification access is on, but Android isn't running Bridge's listener. Open Bridge on the phone and tap Fix (on Xiaomi, turn on Autostart).", true, ""),
+            "Open Bridge on the phone and tap Fix.", true, ""),
         "notifoff" => ("Notification access is off on the phone".into(),
-            "Allow it in Bridge on the phone for notifications to appear here.", false, ""),
+            "Allow it in Bridge on the phone.", false, ""),
         "autostart" => ("Autostart is off on the phone".into(),
-            "Xiaomi phones stop Bridge in the background without it. Turn it on from Bridge on the phone.", false, ""),
+            "Without it the phone stops Bridge in the background. Turn it on from Bridge there.", false, ""),
         "battery" => ("Battery use is restricted on the phone".into(),
-            "Android may pause Bridge while the screen is off, which drops the link. Allow it from Bridge on the phone.", false, ""),
+            "Android may drop the link while the screen is off. Allow it from Bridge on the phone.", false, ""),
         _ => return None,
     };
     Some(PhoneIssue { kind: kind.to_string(), title, detail, error, action })
@@ -124,7 +134,7 @@ impl App {
                     self.settings.update_announced = r.version.clone();
                     self.settings.save();
                     crate::notify::show("Bridge", &format!("Bridge {} is available", r.version),
-                                        "Open Bridge's settings, Updates, to see what's new and update.");
+                                        "Open Settings to see what's new and update.");
                 }
             }
             Checked::Current => self.update_state = State::UpToDate,
@@ -206,12 +216,12 @@ impl App {
         }
     }
 
-    fn key_renewing(&self) -> bool {
+    pub fn key_renewing(&self) -> bool {
         self.phone_status.get("keyrenew").map(|r| r == "busy").unwrap_or(false)
     }
 
     /// What became of Renew now, in words, while the phone still reports it.
-    fn key_renew_note(&self) -> Option<&'static str> {
+    pub fn key_renew_note(&self) -> Option<&'static str> {
         match self.phone_status.get("keyrenew").map(|s| s.as_str()) {
             Some("busy") => Some("Renewing on the phone…"),
             Some("ok") => Some("Renewed just now."),
@@ -227,7 +237,7 @@ impl App {
     /// Why Install can't run right now.
     fn install_blocker(&self) -> Option<&'static str> {
         if self.mirroring || self.connecting || self.files_session {
-            return Some("Close the phone window and Phone files first: installing restarts Bridge.");
+            return Some("Close the phone's windows first");
         }
         None
     }
@@ -300,23 +310,10 @@ impl App {
         let ui = self.window.global::<AppState>();
         let st = self.settings_window.global::<SettingsState>();
 
-        // The phone's worst problem on the main window, under the hero: only
-        // what breaks something (or is about to); the rest is in Settings › Phone.
         let problems = if self.linked { self.phone_problems() } else { vec![] };
         let renew_note = self.key_renew_note();
         let detail_of = |p: &PhoneIssue| if p.action == "renew" { renew_note.unwrap_or(p.detail) } else { p.detail };
-        ui.set_key_renewing(self.key_renewing());
         st.set_key_renewing(self.key_renewing());
-        if let Some(p) = problems.iter().find(|p| p.worth_notifying()) {
-            ui.set_attention_visible(true);
-            ui.set_attention_title(p.title.clone().into());
-            ui.set_attention_detail(detail_of(p).into());
-            ui.set_attention_error(p.error);
-            ui.set_attention_action(p.action.into());
-            ui.set_attention_more((problems.len() - 1) as i32);
-        } else {
-            ui.set_attention_visible(false);
-        }
 
         // Settings › Phone › Health.
         st.set_health_linked(self.linked);
@@ -335,20 +332,20 @@ impl App {
                 let lapses = if days < 1 { "Lapses today unless renewed".to_string() } else { format!("Lapses in {days} day{} unless renewed", if days == 1 { "" } else { "s" }) };
                 (if renew_note.is_some() { format!("Renewed just now. {lapses}") } else { lapses }).into()
             });
-        st.set_key_ok(!issues.contains("keylost") && !issues.contains("keyexp"));
 
         // This PC's update.
         st.set_auto_update(self.settings.update_checks);
-        st.set_last_checked(if self.settings.update_checked_at == 0 { "Not checked yet".into() } else {
+        let checked = if self.settings.update_checked_at == 0 { "Not checked yet".to_string() } else {
             let mins = (now - self.settings.update_checked_at) / 60_000;
-            (if mins < 1 { "Last checked just now".to_string() } else if mins < 60 { format!("Last checked {mins} min ago") }
-             else if mins < 48 * 60 { format!("Last checked {} h ago", mins / 60) } else { format!("Last checked {} days ago", mins / 1440) }).into()
-        });
+            if mins < 1 { "Checked just now".to_string() } else if mins < 60 { format!("Checked {mins} min ago") }
+            else if mins < 48 * 60 { format!("Checked {} h ago", mins / 60) } else { format!("Checked {} days ago", mins / 1440) }
+        };
+        st.set_upd_note(if matches!(self.update_state, State::UpToDate) { "Up to date" } else { "" }.into());
         let (title, detail, progress, buttons): (String, String, f32, Vec<UpdateButton>) = match &self.update_state {
-            State::Idle | State::UpToDate => (format!("Bridge {}", updater::version_label()), "Up to date".into(), -1.0, vec![]),
+            State::Idle | State::UpToDate => (format!("Bridge {}", updater::version_label()), checked, -1.0, vec![button("Check", "check", false)]),
             State::Checking => ("Checking for updates…".into(), String::new(), -2.0, vec![]),
-            State::Available(r) => (format!("Bridge {} is available", r.version), format!("You have {}. Installing restarts Bridge for a few seconds.", updater::current_version()),
-                -1.0, vec![button("Download update", "download", true)]),
+            State::Available(r) => (format!("Bridge {} is available", r.version), format!("You have {}", updater::current_version()),
+                -1.0, vec![button("Download", "download", true)]),
             State::Downloading { release, done, total, per_sec } => (format!("Downloading Bridge {}", release.version),
                 format!("{} of {}{}", mb(*done), mb(*total), if *per_sec > 0 { format!(" · {}/s", mb(*per_sec)) } else { String::new() }),
                 if *total > 0 { *done as f32 / *total as f32 } else { 0.0 },
@@ -357,15 +354,15 @@ impl App {
                 reason.clone().unwrap_or_else(|| format!("Paused at {} of {}", mb(*done), mb(*total))),
                 if *total > 0 { *done as f32 / *total as f32 } else { 0.0 },
                 vec![button("Resume", "download", true), button("Cancel", "cancel", false)]),
-            State::Verifying(r) => (format!("Checking Bridge {}", r.version), "Making sure the download is intact…".into(), -2.0, vec![]),
+            State::Verifying(r) => (format!("Checking Bridge {}", r.version), "Making sure the download is intact".into(), -2.0, vec![]),
             State::Ready(r) => (format!("Bridge {} is ready", r.version),
-                self.install_blocker().unwrap_or("Downloaded and checked. Installing closes Bridge, replaces it and opens the new version; it reconnects to the phone by itself.").into(),
-                -1.0, vec![button("Install and restart", "install", true)]),
-            State::Installing(r) => (format!("Installing Bridge {}", r.version), "Bridge closes and opens again by itself.".into(), -2.0, vec![]),
+                self.install_blocker().unwrap_or("Bridge restarts and reconnects by itself").into(),
+                -1.0, vec![button("Install", "install", true)]),
+            State::Installing(r) => (format!("Installing Bridge {}", r.version), "It opens again by itself".into(), -2.0, vec![]),
             State::Failed(msg, r) => (r.as_ref().map(|r| format!("Bridge {} didn't install", r.version)).unwrap_or_else(|| "Couldn't check for updates".into()),
                 msg.clone(), -1.0,
-                if r.is_some() { vec![button("Try again", "download", true), button("Get it from GitHub", "github", false)] }
-                else { vec![button("Try again", "check", true)] }),
+                if r.is_some() { vec![button("Try Again", "download", true), button("Open GitHub", "github", false)] }
+                else { vec![button("Try Again", "check", true)] }),
         };
         st.set_upd_title(title.into());
         st.set_upd_detail(detail.into());
@@ -387,19 +384,19 @@ impl App {
                                      parts.get(2).and_then(|p| p.parse::<f32>().ok()));
         let have = if phone_ver.is_empty() { "Unknown until the phone links".to_string() } else { phone_ver.clone() };
         let (ptitle, pdetail, pprogress, pbuttons): (String, String, f32, Vec<UpdateButton>) = if !self.linked {
-            (format!("Bridge on the phone: {have}"), "Shown while the phone is nearby.".into(), -1.0, vec![])
+            ("Bridge on the phone".into(), "Shows here when the phone is nearby".into(), -1.0, vec![])
         } else { match stage {
-            "avail" => (format!("Bridge {version} for the phone"), format!("It has {have}. The phone downloads it itself."), -1.0, vec![button("Update phone", "install", true)]),
+            "avail" => (format!("Bridge {version} for the phone"), format!("It has {have}"), -1.0, vec![button("Update", "install", true)]),
             "dl" => (format!("Downloading on the phone · {}%", pct.unwrap_or(0.0) as i32), format!("Bridge {version}"), pct.unwrap_or(0.0) / 100.0,
                      vec![button("Pause", "pause", false), button("Cancel", "cancel", false)]),
             "paused" => (format!("Paused on the phone at {}%", pct.unwrap_or(0.0) as i32), format!("Bridge {version}"), pct.unwrap_or(0.0) / 100.0,
                      vec![button("Resume", "install", true), button("Cancel", "cancel", false)]),
             "verify" => ("The phone is checking the download…".into(), format!("Bridge {version}"), -2.0, vec![]),
-            "perm" => (format!("Bridge {version} is waiting on the phone"), "Allow Bridge to install apps on the phone: open Bridge there and it shows the switch.".into(), -1.0, vec![]),
-            "confirm" => (format!("Bridge {version} is waiting on the phone"), "Confirm the install on the phone.".into(), -1.0, vec![]),
-            "installing" => (format!("Installing Bridge {version} on the phone"), "It reconnects in a moment.".into(), -2.0, vec![]),
-            "failed" => ("The phone's update didn't install".into(), "Open Bridge on the phone to see why.".into(), -1.0, vec![button("Try again", "install", true)]),
-            _ => (format!("Bridge on the phone: {have}"), "Up to date as far as the phone knows.".into(), -1.0, vec![button("Check the phone for updates", "check", false)]),
+            "perm" => (format!("Bridge {version} is waiting on the phone"), "Open Bridge on the phone and allow it to install apps".into(), -1.0, vec![]),
+            "confirm" => (format!("Bridge {version} is waiting on the phone"), "Confirm the install there".into(), -1.0, vec![]),
+            "installing" => (format!("Installing Bridge {version} on the phone"), "It reconnects in a moment".into(), -2.0, vec![]),
+            "failed" => ("The phone's update didn't install".into(), "Open Bridge on the phone to see why".into(), -1.0, vec![button("Try Again", "install", true)]),
+            _ => (format!("Bridge {have} on the phone"), String::new(), -1.0, vec![button("Check", "check", false)]),
         }};
         st.set_phone_upd_title(ptitle.into());
         st.set_phone_upd_detail(pdetail.into());

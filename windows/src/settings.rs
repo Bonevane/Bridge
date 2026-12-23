@@ -31,6 +31,10 @@ pub struct Settings {
     pub files_sort: i32,
     pub files_sort_desc: bool,
     pub files_folders_first: bool,
+    /// Where files from the phone land; empty: Downloads.
+    pub download_dir: String,
+    /// The phone window's place and size, "x,y,width,height" in pixels.
+    pub mirror_place: String,
 }
 
 impl Default for Settings {
@@ -46,7 +50,7 @@ impl Default for Settings {
             keep_ready: true,
             keep_ready_changed_at: 0,
             max_size: 1280,
-            bitrate_mbps: 4,
+            bitrate_mbps: 2, // H.264 here, which needs more than the Mac's H.265
             turn_screen_off: false,
             mute_phone: false,
             sync_dismiss: true,
@@ -57,8 +61,19 @@ impl Default for Settings {
             files_sort: 0,
             files_sort_desc: false,
             files_folders_first: true,
+            download_dir: String::new(),
+            mirror_place: String::new(),
         }
     }
+}
+
+/// A JSON string and back (a Windows path is full of backslashes).
+fn quote(s: &str) -> String {
+    serde_json::Value::from(s).to_string()
+}
+
+fn unquote(v: &str) -> String {
+    serde_json::from_str(v).unwrap_or_default()
 }
 
 fn path() -> PathBuf {
@@ -99,6 +114,8 @@ impl Settings {
                 "files_sort" => s.files_sort = (n as i32).clamp(0, 3),
                 "files_sort_desc" => s.files_sort_desc = b,
                 "files_folders_first" => s.files_folders_first = b,
+                "download_dir" => s.download_dir = unquote(v),
+                "mirror_place" => s.mirror_place = unquote(v),
                 _ => {}
             }
         }
@@ -108,13 +125,14 @@ impl Settings {
     pub fn save(&self) {
         let _ = std::fs::create_dir_all(crate::store::data_dir());
         let text = format!(
-            "{{\n  \"launch_at_login\": {},\n  \"use_bluetooth\": {},\n  \"mirror_notifications\": {},\n  \"notifications_anywhere\": {},\n  \"sync_clipboard\": {},\n  \"background_clipboard\": {},\n  \"keep_ready\": {},\n  \"keep_ready_changed_at\": {},\n  \"max_size\": {},\n  \"bitrate_mbps\": {},\n  \"turn_screen_off\": {},\n  \"mute_phone\": {},\n  \"sync_dismiss\": {},\n  \"update_checks\": {},\n  \"update_checked_at\": {},\n  \"update_retry_after\": {},\n  \"update_announced\": \"{}\",\n  \"files_sort\": {},\n  \"files_sort_desc\": {},\n  \"files_folders_first\": {}\n}}\n",
+            "{{\n  \"launch_at_login\": {},\n  \"use_bluetooth\": {},\n  \"mirror_notifications\": {},\n  \"notifications_anywhere\": {},\n  \"sync_clipboard\": {},\n  \"background_clipboard\": {},\n  \"keep_ready\": {},\n  \"keep_ready_changed_at\": {},\n  \"max_size\": {},\n  \"bitrate_mbps\": {},\n  \"turn_screen_off\": {},\n  \"mute_phone\": {},\n  \"sync_dismiss\": {},\n  \"update_checks\": {},\n  \"update_checked_at\": {},\n  \"update_retry_after\": {},\n  \"update_announced\": \"{}\",\n  \"files_sort\": {},\n  \"files_sort_desc\": {},\n  \"files_folders_first\": {},\n  \"download_dir\": {},\n  \"mirror_place\": {}\n}}\n",
             self.launch_at_login, self.use_bluetooth, self.mirror_notifications, self.notifications_anywhere,
             self.sync_clipboard, self.background_clipboard, self.keep_ready, self.keep_ready_changed_at,
             self.max_size, self.bitrate_mbps, self.turn_screen_off, self.mute_phone, self.sync_dismiss,
             self.update_checks, self.update_checked_at, self.update_retry_after,
             self.update_announced.replace('"', ""),
-            self.files_sort, self.files_sort_desc, self.files_folders_first
+            self.files_sort, self.files_sort_desc, self.files_folders_first,
+            quote(&self.download_dir), quote(&self.mirror_place)
         );
         let _ = std::fs::write(path(), text);
         apply_launch_at_login(self.launch_at_login);
@@ -162,4 +180,16 @@ fn apply_launch_at_login(on: bool) {
         }
     }
     *applied = Some(on);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn paths_survive_saving() {
+        let path = r#"C:\Users\me\My "phone", files"#;
+        assert_eq!(unquote(&quote(path)), path);
+        assert!(!quote(path).contains('\n'));
+    }
 }

@@ -1,120 +1,20 @@
 import AppKit
 import SwiftUI
 
-/// Bridge's settings, in the shape macOS uses: icon tabs across the top, and
-/// inside each one a grouped `Form` where anything with a consequence says what
-/// it is. The General tab opens with what's true right now, so the window is
-/// useful before you change a thing.
+/// Bridge's settings: four tabs, each a grouped `Form`. A row says what it is
+/// and, under that, the one thing worth knowing before you change it.
 struct SettingsView: View {
     @ObservedObject var bridge: BridgeController
-    @ObservedObject var updater = MacUpdater.shared
+    @ObservedObject var codes = PhoneCodes.shared
 
     var body: some View {
         TabView(selection: $bridge.settingsTab) {
-            generalTab
-                .tabItem { Label("General", systemImage: "gearshape") }
-                .tag("general")
-            phoneTab
-                .tabItem { Label("Phone", systemImage: "iphone") }
-                .tag("phone")
-            displayTab
-                .tabItem { Label("Mirroring", systemImage: "display") }
-                .tag("mirroring")
-            pairingTab
-                .tabItem { Label("Pairing", systemImage: "link") }
-                .tag("pairing")
-            UpdatesTab(bridge: bridge, updater: updater)
-                .tabItem { Label("Updates", systemImage: "arrow.down.circle") }
-                .tag("updates")
+            GeneralTab(bridge: bridge).tabItem { Label("General", systemImage: "gearshape") }.tag("general")
+            phoneTab.tabItem { Label("Phone", systemImage: "iphone") }.tag("phone")
+            mirroringTab.tabItem { Label("Mirroring", systemImage: "display") }.tag("mirroring")
+            syncTab.tabItem { Label("Sync", systemImage: "arrow.clockwise") }.tag("sync")
         }
-        .frame(width: 500, height: 470)
-    }
-
-    // MARK: - General
-
-    private var generalTab: some View {
-        Form {
-            Section {
-                StatusLine(icon: "dot.radiowaves.left.and.right", title: "Bluetooth",
-                           value: bridge.bluetoothLinked ? "Linked to your phone" : "Phone not in range",
-                           good: bridge.bluetoothLinked)
-                StatusLine(icon: "globe", title: "Phone's tunnel",
-                           value: bridge.phoneTunnelOn ? "On, reachable anywhere" : "Off, nearby only",
-                           good: bridge.phoneTunnelOn)
-                StatusLine(icon: "bolt.horizontal", title: "Between sessions",
-                           value: bridge.keepReady ? "Kept ready" : "USB debugging off",
-                           good: bridge.keepReady)
-            } header: {
-                Text("Right now")
-            } footer: {
-                Text(bridge.bluetoothLinked && !bridge.phoneTunnelOn
-                     ? "Mirroring needs the tunnel. Bridge turns it on over Bluetooth when you click Mirror Phone."
-                     : "Notifications and the clipboard use Bluetooth; mirroring uses the tunnel.")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .multilineTextAlignment(.center)
-                    .frame(maxWidth: .infinity, alignment: .center)
-            }
-
-            Section {
-                Toggle("Open Bridge at login", isOn: $bridge.launchAtLogin)
-            } footer: {
-                Text("Bridge lives in the menu bar, and shows a Dock icon only while a phone window is open.")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .multilineTextAlignment(.center)
-                    .frame(maxWidth: .infinity, alignment: .center)
-            }
-        }
-        .formStyle(.grouped)
-    }
-
-    // MARK: - Display
-
-    private var displayTab: some View {
-        Form {
-            Section {
-                Picker("Resolution", selection: $bridge.maxSize) {
-                    Text("720 px").tag(720)
-                    Text("1024 px").tag(1024)
-                    Text("1280 px").tag(1280)
-                    Text("1600 px").tag(1600)
-                    Text("Full size").tag(0)
-                }
-                Stepper(value: $bridge.bitrateMbps, in: 1...16) {
-                    LabeledContent("Bitrate", value: "\(bridge.bitrateMbps) Mbps")
-                }
-            } header: {
-                Text("Video")
-            } footer: {
-                Text("Bridge lowers the bitrate by itself when the connection can't keep up, and raises it again afterwards.")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .multilineTextAlignment(.center)
-                    .frame(maxWidth: .infinity, alignment: .center)
-            }
-
-            Section("While mirroring") {
-                Toggle("Turn the phone's screen off", isOn: $bridge.turnScreenOff)
-                Toggle("Mute the phone", isOn: $bridge.mutePhone)
-            }
-            Section {
-                VStack(spacing: 3) {
-                    Text("Bridge \(Bundle.main.shortVersion)")
-                        .font(.caption)
-                    HStack(spacing: 5) {
-                        Text("Made by").font(.caption).foregroundStyle(.secondary)
-                        Link("Bonevane", destination: URL(string: "https://github.com/Bonevane")!)
-                            .font(.caption)
-                        Text("·").font(.caption).foregroundStyle(.secondary)
-                        Link("bonevane.dev", destination: URL(string: "https://bonevane.dev")!)
-                            .font(.caption)
-                    }
-                }
-                .frame(maxWidth: .infinity, alignment: .center)
-            }
-        }
-        .formStyle(.grouped)
+        .frame(width: 480)
     }
 
     // MARK: - Phone
@@ -122,163 +22,148 @@ struct SettingsView: View {
     private var phoneTab: some View {
         Form {
             PhoneHealthSection(bridge: bridge)
-
             Section {
-                Toggle("Keep the phone ready", isOn: $bridge.keepReady)
-            } header: {
-                Text("Between sessions")
-            } footer: {
-                Text(bridge.keepReady
-                     ? "USB debugging stays on, over the cable only, so nothing is reachable on the network. Connecting works from anywhere, including cellular. Pause it when an app refuses to run."
-                     : "USB debugging is turned off after each session, so apps that check for it behave normally. Connecting then needs Wi-Fi for about a second, which means cellular only works if the last session ended on cellular.")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .multilineTextAlignment(.center)
-                    .frame(maxWidth: .infinity, alignment: .center)
+                Toggle(isOn: $bridge.keepReady) {
+                    RowText("Keep ready between sessions", bridge.keepReady ? "Connect any time, even on mobile data"
+                                                                          : "USB debugging goes off after each session")
+                }
+                Toggle(isOn: $bridge.useBluetooth) { RowText("Use Bluetooth when nearby", "Costs the phone almost nothing") }
             }
-
             Section {
-                Toggle("Use Bluetooth when the phone is nearby", isOn: $bridge.useBluetooth)
-                LabeledContent("Bluetooth", value: bridge.bluetoothLinked ? "Linked" : "Not in range")
-            } header: {
-                Text("Short-range link")
-            } footer: {
-                Text("Notifications and the clipboard travel over Bluetooth when the phone is within range, which costs almost nothing. Without it they need an open internet tunnel.")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .multilineTextAlignment(.center)
-                    .frame(maxWidth: .infinity, alignment: .center)
-            }
-
-            Section {
-                Toggle("Show the phone's notifications", isOn: $bridge.mirrorNotifications)
-                Toggle("Also over the internet, when the phone is far away", isOn: $bridge.notificationsAnywhere)
-                    .disabled(!bridge.mirrorNotifications)
-                Toggle("Clear on both sides", isOn: $bridge.syncDismissals)
-                    .disabled(!bridge.mirrorNotifications)
-                    .help("Clearing a notification here clears it on the phone, and clearing it on the phone removes it from this Mac")
-            } header: {
-                Text("Notifications")
-            } footer: {
-                Text("The first option is free: notifications come over Bluetooth while the phone is nearby, with no internet connection and no USB debugging. The second keeps a tunnel open so they also arrive when the phone is elsewhere; that costs the phone a little battery and data all the time.")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .multilineTextAlignment(.center)
-                    .frame(maxWidth: .infinity, alignment: .center)
-            }
-
-            Section {
-                Toggle("Sync the clipboard", isOn: $bridge.syncClipboard)
-                Toggle("Also over the internet, when the phone is far away", isOn: $bridge.backgroundClipboard)
-                    .disabled(!bridge.syncClipboard)
-            } header: {
-                Text("Clipboard")
-            } footer: {
-                Text("The first option is free: while a phone window is open the clipboard rides the mirroring session, and while the phone is nearby it goes over Bluetooth. The second also syncs it when the phone is out of Bluetooth range, over the internet: it keeps the tunnel and the phone's helper running, which costs battery and data, and turns on \"keep ready\".")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .multilineTextAlignment(.center)
-                    .frame(maxWidth: .infinity, alignment: .center)
+                if bridge.isPaired {
+                    LabeledContent {
+                        Button("Copy") {
+                            NSPasteboard.general.clearContents()
+                            NSPasteboard.general.setString("\(bridge.ticket) \(bridge.pairSecret)", forType: .string)
+                        }
+                    } label: { RowText("Ticket", "Works like a password, so keep it private") }
+                }
+                LabeledContent {
+                    HStack {
+                        Button("Paste Ticket") { bridge.pasteTicket() }
+                        Button("Set Up Over USB…") { bridge.openSetup() }
+                    }
+                    .disabled(bridge.isBusy || bridge.isConnected)
+                } label: { RowText(bridge.isPaired ? "Pair again" : "Pair", bridge.ticketProblem) }
             }
         }
-        .formStyle(.grouped)
+        .settingsPage()
     }
 
-    // MARK: - Pairing
+    // MARK: - Mirroring
 
-    private var pairingTab: some View {
+    private var mirroringTab: some View {
         Form {
             Section {
-                LabeledContent("Ticket") {
-                    HStack(spacing: 6) {
-                        Text(bridge.ticket.isEmpty ? "Not paired" : shortTicket)
-                            .font(.system(.body, design: .monospaced))
-                            .foregroundStyle(bridge.ticket.isEmpty ? .secondary : .primary)
-                            .lineLimit(1)
-                            .truncationMode(.middle)
-                        if !bridge.ticket.isEmpty {
-                            Button {
-                                NSPasteboard.general.clearContents()
-                                NSPasteboard.general.setString(bridge.ticket, forType: .string)
-                            } label: {
-                                Image(systemName: "doc.on.doc")
-                            }
-                            .buttonStyle(.borderless)
-                            .help("Copy the ticket")
-                        }
-                    }
-                }
-                Button("Set Up Over USB…") { bridge.setUpOverUSB() }
-                    .disabled(bridge.isBusy || bridge.isConnected)
-            } header: {
-                Text("This phone")
-            } footer: {
-                Text("Needed once. Plug the phone in, unlock it, and click. Treat the ticket like a password: anyone who has it can reach the phone.")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .multilineTextAlignment(.center)
-                    .frame(maxWidth: .infinity, alignment: .center)
+                Picker(selection: $bridge.maxSize) {
+                    Text("720 px").tag(720)
+                    Text("1024 px").tag(1024)
+                    Text("1280 px").tag(1280)
+                    Text("1600 px").tag(1600)
+                    Text("Full size").tag(0)
+                } label: { Text("Resolution") }
+                Picker(selection: $bridge.bitrateMbps) {
+                    ForEach(bitrates, id: \.self) { Text("\($0.formatted()) Mbps").tag($0) }
+                } label: { RowText("Bitrate", "Drops by itself on a slow connection") }
             }
-
             Section {
-                HStack {
-                    TextField("endpoint…", text: $bridge.ticket)
-                        .font(.system(.body, design: .monospaced))
-                        .disabled(bridge.isBusy || bridge.isConnected)
-                    Button("Paste") {
-                        if let s = NSPasteboard.general.string(forType: .string)?
-                            .trimmingCharacters(in: .whitespacesAndNewlines) {
-                            bridge.ticket = s
-                        }
-                    }
-                    .disabled(bridge.isBusy || bridge.isConnected)
-                }
-                if !bridge.ticket.isEmpty {
-                    let ok = bridge.ticket.hasPrefix("endpoint")
-                    StatusLine(icon: ok ? "checkmark.circle.fill" : "exclamationmark.triangle.fill",
-                               title: "Ticket",
-                               value: ok ? "Looks right" : "Should start with \"endpoint\"",
-                               good: ok)
-                }
-            } header: {
-                Text("Pair without a cable")
-            } footer: {
-                Text("On the phone, tap Copy under Ticket and get it to this Mac privately (AirDrop, Notes, a message to yourself). Then click Paste. Never post the ticket anywhere: it's a key, not an address.")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .multilineTextAlignment(.center)
-                    .frame(maxWidth: .infinity, alignment: .center)
+                Toggle("Turn the phone's screen off", isOn: $bridge.turnScreenOff)
+                Toggle(isOn: $bridge.mutePhone) { RowText("Mute the phone", "Alarms and calls still ring on it") }
             }
         }
-        .formStyle(.grouped)
+        .settingsPage()
     }
 
-    private var shortTicket: String {
-        let t = bridge.ticket
-        return t.count > 28 ? "\(t.prefix(14))…\(t.suffix(8))" : t
+    /// Including a value set by an older version that isn't on the list.
+    private var bitrates: [Double] {
+        Array(Set(BridgeController.bitrates + [bridge.bitrateMbps])).sorted()
+    }
+
+    // MARK: - Sync
+
+    private var syncTab: some View {
+        Form {
+            Section {
+                Toggle(isOn: $bridge.mirrorNotifications) { RowText("Notifications", "Over Bluetooth while the phone is nearby") }
+                Toggle(isOn: $bridge.notificationsAnywhere) { RowText("Also when it's away", "Stays online, so it uses battery and data") }
+                    .disabled(!bridge.mirrorNotifications)
+                Toggle("Clear on both sides", isOn: $bridge.syncDismissals).disabled(!bridge.mirrorNotifications)
+            }
+            Section {
+                Toggle(isOn: $bridge.syncClipboard) { RowText("Clipboard", "Over Bluetooth, or while mirroring") }
+                Toggle(isOn: $bridge.backgroundClipboard) { RowText("Also when it's away", "Stays online, and keeps the phone ready") }
+                    .disabled(!bridge.syncClipboard)
+            }
+            Section {
+                LabeledContent { Text(onOff(codes.sharing)) } label: { RowText("Auth codes", "From texts, email and Authenticator") }
+                LabeledContent { Text(onOff(bridge.phoneAppsWhileLocked)) } label: { RowText("Open apps while locked", "Without the PIN") }
+            } footer: {
+                Text("These two are switched on from the phone.").font(.caption).foregroundStyle(.secondary)
+                    .frame(maxWidth: .infinity)
+            }
+        }
+        .settingsPage()
+    }
+
+    private func onOff(_ on: Bool?) -> String { on.map { $0 ? "On" : "Off" } ?? "–" }
+}
+
+/// A row's name with a short line under it.
+struct RowText: View {
+    let title: String, detail: String?
+    init(_ title: String, _ detail: String? = nil) { self.title = title; self.detail = detail }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 1) {
+            Text(title)
+            if let detail = detail, !detail.isEmpty {
+                Text(detail).font(.system(size: 11)).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+            }
+        }
+        // A form lines the switch or button up with the first line of text,
+        // which looks too high beside two. This gives it the middle instead.
+        .alignmentGuide(.firstTextBaseline) { $0[VerticalAlignment.center] + 5 }
     }
 }
 
-/// A read-only line with a tinted icon: state, not a control.
-struct StatusLine: View {
-    let icon: String
-    let title: String
-    let value: String
-    let good: Bool
+private extension View {
+    /// As tall as what's in it, like System Settings' own small panes.
+    func settingsPage() -> some View {
+        formStyle(.grouped).fixedSize(horizontal: false, vertical: true)
+    }
+}
+
+// MARK: - General
+
+struct GeneralTab: View {
+    @ObservedObject var bridge: BridgeController
+    @ObservedObject var updater = MacUpdater.shared
 
     var body: some View {
-        HStack(spacing: 10) {
-            ZStack {
-                RoundedRectangle(cornerRadius: 6, style: .continuous)
-                    .fill((good ? Color.green : Color.secondary).opacity(0.18))
-                    .frame(width: 24, height: 24)
-                Image(systemName: icon)
-                    .font(.system(size: 12, weight: .medium))
-                    .foregroundStyle(good ? Color.green : Color.secondary)
+        Form {
+            Section {
+                Toggle(isOn: $bridge.launchAtLogin) { RowText("Open at login", "Bridge lives in the menu bar") }
             }
-            Text(title)
-            Spacer()
-            Text(value).foregroundStyle(.secondary)
+            Section {
+                MacUpdateRows(updater: updater)
+                PhoneUpdateRows(bridge: bridge)
+                Toggle(isOn: Binding(get: { updater.automaticChecks }, set: { updater.automaticChecks = $0 })) {
+                    RowText("Check for updates daily", "Nothing installs until you click Update")
+                }
+            }
+            Section {
+                LabeledContent("Activity log") { Button("Open") { NSWorkspace.shared.open(LogFile.url) } }
+            } footer: {
+                HStack(spacing: 4) {
+                    Text("Made by").foregroundStyle(.secondary)
+                    Link("Bonevane", destination: URL(string: "https://github.com/Bonevane")!)
+                    Text("·").foregroundStyle(.secondary)
+                    Link("bonevane.dev", destination: URL(string: "https://bonevane.dev")!)
+                }
+                .font(.caption)
+                .frame(maxWidth: .infinity)
+            }
         }
+        .settingsPage()
     }
 }

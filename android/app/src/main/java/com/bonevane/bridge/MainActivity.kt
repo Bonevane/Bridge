@@ -1,13 +1,11 @@
 package com.bonevane.bridge
 
-import android.Manifest
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Bundle
-import android.os.PowerManager
 import android.provider.Settings
 import android.widget.Toast
 import androidx.activity.ComponentActivity
@@ -16,6 +14,7 @@ import androidx.activity.enableEdgeToEdge
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
+import com.bonevane.bridge.ui.Actions
 import com.bonevane.bridge.ui.BridgeScreen
 import com.bonevane.bridge.ui.BridgeTheme
 import com.bonevane.bridge.ui.Mode
@@ -44,93 +43,83 @@ class MainActivity : ComponentActivity() {
         handleIntent(intent)
         accessState = Access.all(this)
 
-        // Notifications for the foreground service, Bluetooth for the short-range
-        // link to the Mac. Asked for together so there's one round of prompts.
-        val wanted = listOf(
-            Manifest.permission.POST_NOTIFICATIONS,
-            "android.permission.BLUETOOTH_ADVERTISE",
-            "android.permission.BLUETOOTH_CONNECT",
-        ).filter { checkSelfPermission(it) != PackageManager.PERMISSION_GRANTED }
-        if (wanted.isNotEmpty()) requestPermissions(wanted.toTypedArray(), 1)
-
         setContent {
             BridgeTheme {
-                BridgeScreen(
-                    onModeChange = ::setMode,
-                    onCopyTicket = ::copyTicket,
-                    onGetReady = {
-                        Thread {
-                            runCatching { DaemonManager.start(this) }
-                                .onFailure { TunnelState.log("Couldn't get ready: ${it.message}") }
-                        }.start()
-                    },
-                    onPause = {
-                        val policy = TunnelService.current?.policy
-                        Thread {
-                            if (policy != null) policy.pause(15)
-                            else DaemonManager.stop(this, force = true)
-                        }.start()
-                    },
-                    onLockDown = {
-                        Thread { DaemonManager.stop(this, force = true) }.start()
-                    },
-                    onStopEverything = {
-                        Thread {
-                            // USB debugging off ends the helper and the clipboard
-                            // server with it (they live in adbd's process group).
-                            TunnelState.log("Stop everything: ${DaemonManager.stop(this, force = true)}")
-                        }.start()
-                        // Android keeps Bridge's notification listener bound
-                        // while access is granted; let go of it until a mode
-                        // is switched on again (setMode rebinds).
-                        runCatching { NotificationService.current?.requestUnbind() }
-                    },
-                    onKeepReadyChange = { on ->
-                        Prefs.setKeepReady(this, on)
-                        if (on) TunnelService.current?.policy?.maybeStart("setting turned on")
-                    },
-                    onAutostartChange = { Prefs.setAutostart(this, it) },
-                    onStatusNotificationSettings = {
-                        runCatching {
-                            startActivity(
-                                Intent(android.provider.Settings.ACTION_CHANNEL_NOTIFICATION_SETTINGS)
-                                    .putExtra(android.provider.Settings.EXTRA_APP_PACKAGE, packageName)
-                                    .putExtra(android.provider.Settings.EXTRA_CHANNEL_ID, "tunnel")
-                            )
-                        }
-                    },
-                    onStopMirroring = { TunnelService.endMirroring(this) },
-                    onResumePause = {
-                        val policy = TunnelService.current?.policy
-                        Thread { policy?.resume() }.start()
-                    },
-                    onShareLog = {
-                        // Straight into WhatsApp, email, notes…: the log is what
-                        // gets sent when something goes wrong.
-                        val send = Intent(Intent.ACTION_SEND)
-                            .setType("text/plain")
-                            .putExtra(Intent.EXTRA_SUBJECT, "Bridge log")
-                            .putExtra(Intent.EXTRA_TEXT, TunnelState.logText())
-                        runCatching { startActivity(Intent.createChooser(send, "Share the log")) }
-                    },
-                    onNewIdentity = ::newIdentity,
-                    onGrantAccess = ::grantAccess,
-                    onOpenLink = { url ->
-                        runCatching { startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url))) }
-                    },
-                    version = versionName(),
-                    isIgnoringBatteryOptimisations = {
-                        getSystemService(PowerManager::class.java).isIgnoringBatteryOptimizations(packageName)
-                    },
-                    accessItems = accessState,
-                )
+                BridgeScreen(screenActions(), versionName(), accessState)
             }
         }
     }
 
+    /** What the screens' buttons do. Anything that waits for the helper runs on its own thread. */
+    private fun screenActions() = Actions(
+        setMode = ::setMode,
+        copyTicket = ::copyTicket,
+        getReady = {
+            Thread {
+                runCatching { DaemonManager.start(this) }
+                    .onFailure { TunnelState.log("Couldn't get ready: ${it.message}") }
+            }.start()
+        },
+        pause = {
+            val policy = TunnelService.current?.policy
+            Thread {
+                if (policy != null) policy.pause(15) else DaemonManager.stop(this, force = true)
+            }.start()
+        },
+        resume = {
+            val policy = TunnelService.current?.policy
+            Thread { policy?.resume() }.start()
+        },
+        turnDebuggingOff = { Thread { DaemonManager.stop(this, force = true) }.start() },
+        stopEverything = {
+            Thread {
+                // USB debugging off ends the helper and the clipboard server
+                // with it (they live in adbd's process group).
+                TunnelState.log("Stop everything: ${DaemonManager.stop(this, force = true)}")
+            }.start()
+            // Android keeps Bridge's notification listener bound while access is
+            // granted; let go of it until a mode is switched on again (setMode rebinds).
+            runCatching { NotificationService.current?.requestUnbind() }
+        },
+        stopMirroring = { TunnelService.endMirroring(this) },
+        setKeepReady = { on ->
+            Prefs.setKeepReady(this, on)
+            if (on) TunnelService.current?.policy?.maybeStart("setting turned on")
+        },
+        setAutostart = { Prefs.setAutostart(this, it) },
+        statusNotificationSettings = {
+            runCatching {
+                startActivity(
+                    Intent(Settings.ACTION_CHANNEL_NOTIFICATION_SETTINGS)
+                        .putExtra(Settings.EXTRA_APP_PACKAGE, packageName)
+                        .putExtra(Settings.EXTRA_CHANNEL_ID, "tunnel")
+                )
+            }
+        },
+        shareLog = {
+            // Straight into WhatsApp, email, notes…: the log is what gets sent
+            // when something goes wrong.
+            val send = Intent(Intent.ACTION_SEND)
+                .setType("text/plain")
+                .putExtra(Intent.EXTRA_SUBJECT, "Bridge log")
+                .putExtra(Intent.EXTRA_TEXT, TunnelState.logText())
+            runCatching { startActivity(Intent.createChooser(send, "Share the log")) }
+        },
+        newIdentity = ::newIdentity,
+        grant = ::grantAccess,
+        appInfo = { runCatching { startActivity(Access.appDetails(this)) } },
+        openLink = { url -> runCatching { startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url))) } },
+    )
+
     override fun onPause() {
         visible = false
         super.onPause()
+    }
+
+    override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<String>, grantResults: IntArray) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+        accessState = Access.all(this)
+        TunnelService.current?.ble?.let { runCatching { it.start() } }
     }
 
     override fun onResume() {
@@ -219,10 +208,14 @@ class MainActivity : ComponentActivity() {
     /// Asks for one permission: a runtime prompt where that applies, otherwise
     /// the settings screen that grants it.
     private fun grantAccess(item: Access) {
+        val asked = Prefs.accessOpened(this, item.id)
+        Prefs.setAccessOpened(this, item.id)
         val missing = item.runtimePermissions.filter {
             checkSelfPermission(it) != PackageManager.PERMISSION_GRANTED
         }
-        if (missing.isNotEmpty()) {
+        // Refused twice, Android no longer shows its prompt, and the button
+        // would do nothing: go to the settings screen instead.
+        if (missing.isNotEmpty() && (!asked || missing.any { shouldShowRequestPermissionRationale(it) })) {
             requestPermissions(missing.toTypedArray(), 2)
             return
         }
@@ -251,13 +244,7 @@ class MainActivity : ComponentActivity() {
                     putBoolean("android.content.extra.IS_SENSITIVE", true)
                 }
             })
-        Toast.makeText(this, "Ticket copied", Toast.LENGTH_SHORT).show()
-    }
-
-    private fun askBatteryExemption() {
-        startActivity(
-            Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS, Uri.parse("package:$packageName"))
-        )
+        Toast.makeText(this, "Copied. It works like a password, so keep it private.", Toast.LENGTH_LONG).show()
     }
 
     private fun newIdentity() {

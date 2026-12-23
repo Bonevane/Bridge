@@ -56,3 +56,25 @@ pub fn watch(events: Sender<Event>) {
         }
     });
 }
+
+/// Whether the screen is locked, as far as the desktop tells logind.
+pub fn locked() -> bool {
+    use std::sync::OnceLock;
+    static SESSION: OnceLock<Option<Proxy<'static>>> = OnceLock::new();
+    SESSION
+        .get_or_init(|| {
+            Proxy::new(&Connection::system().ok()?, "org.freedesktop.login1", "/org/freedesktop/login1/session/auto", "org.freedesktop.login1.Session").ok()
+        })
+        .as_ref()
+        .and_then(|s| {
+            let props: std::collections::HashMap<String, zbus::zvariant::OwnedValue> = s
+                .connection()
+                .call_method(Some("org.freedesktop.login1"), "/org/freedesktop/login1/session/auto", Some("org.freedesktop.DBus.Properties"), "GetAll", &("org.freedesktop.login1.Session",))
+                .ok()?
+                .body()
+                .deserialize()
+                .ok()?;
+            bool::try_from(props.get("LockedHint")?.try_clone().ok()?).ok()
+        })
+        .unwrap_or(false)
+}

@@ -85,13 +85,7 @@ final class StatusItemController: NSObject, NSWindowDelegate {
         item.menu = nil
     }
 
-    @objc private func openSettings() {
-        NSApp.setActivationPolicy(.regular)
-        NSApp.activate(ignoringOtherApps: true)
-        for name in ["showSettingsWindow:", "showPreferencesWindow:"] {
-            if NSApp.sendAction(Selector((name)), to: nil, from: nil) { return }
-        }
-    }
+    @objc private func openSettings() { bridge.openSettings(tab: nil) }
 
     /// The standard About panel, with the author's links live in the credits.
     @objc private func showAbout() {
@@ -135,7 +129,8 @@ final class StatusItemController: NSObject, NSWindowDelegate {
     }
 
     private func openPanel() {
-        let hosting = ResizingHostingView(rootView: MenuView(bridge: bridge))
+        let hosting = ResizingHostingView(rootView: MenuView(bridge: bridge)
+            .environment(\.controlActiveState, .key))     // switches keep their colour though the panel is never key
         hosting.setFrameSize(hosting.fittingSize)
 
         let panel = NSPanel(contentRect: NSRect(origin: .zero, size: hosting.fittingSize),

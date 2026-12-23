@@ -1,0 +1,176 @@
+diff --git a/Cargo.toml b/Cargo.toml
+index b53e129..2cf16e8 100644
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -39,3 +39,6 @@ codegen-units = 1
+ lto = true
+ debug = "none"
+ strip = true
++
++[patch.crates-io]
++iroh = { path = "../iroh" }
+diff --git a/src/main.rs b/src/main.rs
+index 097b12d..32a96cb 100644
+--- a/src/main.rs
++++ b/src/main.rs
+@@ -25,7 +25,10 @@ use {
+     tokio::net::{UnixListener, UnixStream},
+ };
+ 
+-const ONLINE_TIMEOUT: Duration = Duration::from_secs(5);
++mod relays;
++
++// Bridge: long enough to find out that our relay is down and reach another.
++const ONLINE_TIMEOUT: Duration = Duration::from_secs(12);
+ 
+ /// Create a dumb pipe between two machines, using an iroh endpoint.
+ ///
+@@ -289,7 +292,14 @@ fn get_or_create_secret() -> Result<SecretKey> {
+     match std::env::var("IROH_SECRET") {
+         Ok(secret) => SecretKey::from_str(&secret).std_context("invalid secret"),
+         Err(_) => {
+-            let key = SecretKey::generate();
++            // Bridge: computers get a new key each time, one that starts with a
++            // zero byte, so that our relay can count phones and computers apart.
++            let key = loop {
++                let key = SecretKey::generate();
++                if key.public().as_bytes()[0] == 0 {
++                    break key;
++                }
++            };
+             eprintln!(
+                 "using secret key {}",
+                 data_encoding::HEXLOWER.encode(&key.to_bytes())
+@@ -306,6 +316,7 @@ async fn create_endpoint(
+     alpns: Vec<Vec<u8>>,
+ ) -> Result<Endpoint> {
+     let mut builder = Endpoint::builder(presets::N0)
++        .relay_mode(iroh::RelayMode::Custom(relays::at_start()))
+         .secret_key(secret_key)
+         .alpns(alpns);
+     if let Some(addr) = common.ipv4_addr {
+@@ -315,6 +326,7 @@ async fn create_endpoint(
+         builder = builder.bind_addr(addr)?;
+     }
+     let endpoint = builder.bind().await.anyerr()?;
++    tokio::spawn(relays::look_after(endpoint.clone()));
+     Ok(endpoint)
+ }
+ 
+diff --git a/src/relays.rs b/src/relays.rs
+new file mode 100644
+index 0000000..2511e7f
+--- /dev/null
++++ b/src/relays.rs
+@@ -0,0 +1,111 @@
++//! Which relay the tunnel uses (Bridge's addition to dumbpipe).
++//!
++//! Bridge's own relay is the home relay whenever it answers: it is faster than
++//! iroh's public ones. Those are added a moment later, because they also tell a
++//! device its public address, which direct connections need, and because they
++//! take over when ours is down or has used up its month.
++use std::time::Duration;
++
++use iroh::{defaults::prod::default_relay_map, Endpoint, RelayConfig, RelayMap, RelayUrl, Watcher};
++use tokio::{
++    io::{AsyncReadExt, AsyncWriteExt},
++    net::TcpStream,
++    time::{sleep, timeout},
++};
++
++const OURS: &str = "bridge-relay-sin.fly.dev";
++const PUBLIC: &str = "use1-1.relay.n0.iroh.link";
++
++/// How long our relay may be out of reach before we check whether it is down.
++const PATIENCE: Duration = Duration::from_millis(2500);
++/// How often to see whether it is back.
++const RETRY: Duration = Duration::from_secs(300);
++
++fn ours() -> RelayConfig {
++    let url: RelayUrl = format!("https://{OURS}").parse().expect("a valid address");
++    // No QUIC: that is how the patched iroh recognises our relay.
++    RelayConfig::new(url, None)
++}
++
++/// What a new endpoint starts with: our relay alone, so that it doesn't spend
++/// three seconds on UDP checks that many networks block.
++pub fn at_start() -> RelayMap {
++    RelayMap::from_iter([ours()])
++}
++
++/// Keeps the endpoint on our relay while it works, and off it while it doesn't.
++pub async fn look_after(endpoint: Endpoint) {
++    let ours = ours();
++    if timeout(PATIENCE, connected(&endpoint)).await.is_err() && is_down(&endpoint).await {
++        endpoint.remove_relay(&ours.url).await;
++        eprintln!("Bridge's relay isn't available, using a public one");
++    }
++    for relay in default_relay_map().relays::<Vec<_>>() {
++        endpoint.insert_relay(relay.url.clone(), relay).await;
++    }
++    let mut using = endpoint.home_relay_status().get().iter().any(|s| s.url() == &ours.url);
++    loop {
++        if endpoint.is_closed() {
++            return;
++        }
++        if using {
++            sleep(Duration::from_secs(3)).await;
++            if timeout(PATIENCE, connected(&endpoint)).await.is_err() && is_down(&endpoint).await {
++                endpoint.remove_relay(&ours.url).await;
++                eprintln!("Bridge's relay stopped answering, using a public one");
++                using = false;
++            }
++        } else {
++            sleep(RETRY).await;
++            if answers(&endpoint, OURS).await == Some(true) {
++                endpoint.insert_relay(ours.url.clone(), ours.clone().into()).await;
++                eprintln!("Bridge's relay is back");
++                using = true;
++            }
++        }
++    }
++}
++
++async fn connected(endpoint: &Endpoint) {
++    endpoint.online().await
++}
++
++/// True when our relay is the problem, false when it's fine or we're offline.
++async fn is_down(endpoint: &Endpoint) -> bool {
++    let ours = answers(endpoint, OURS);
++    let public = connect(endpoint, PUBLIC, 443);
++    tokio::pin!(ours, public);
++    tokio::select! {
++        ok = &mut ours => match ok {
++            Some(ok) => !ok,
++            None => public.await.is_some(),
++        },
++        reached = &mut public => match timeout(Duration::from_millis(1500), &mut ours).await {
++            Ok(ok) => ok != Some(true) && reached.is_some(),
++            // The public one answers and ours doesn't: down, or blocked here.
++            Err(_) => reached.is_some(),
++        },
++    }
++}
++
++async fn connect(endpoint: &Endpoint, host: &str, port: u16) -> Option<TcpStream> {
++    let dns = endpoint.dns_resolver().ok()?;
++    let attempt = async {
++        let ip = dns.lookup_ipv4(host, Duration::from_secs(3)).await.ok()?.next()?;
++        TcpStream::connect((ip, port)).await.ok()
++    };
++    timeout(Duration::from_secs(5), attempt).await.ok().flatten()
++}
++
++/// Asks our relay whether it works: None if nothing came back at all.
++async fn answers(endpoint: &Endpoint, host: &str) -> Option<bool> {
++    let ask = async {
++        let mut stream = connect(endpoint, host, 80).await?;
++        let request = format!("GET /ping HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n");
++        stream.write_all(request.as_bytes()).await.ok()?;
++        let mut reply = [0u8; 12];
++        stream.read_exact(&mut reply).await.ok()?;
++        Some(&reply[9..] == b"200")
++    };
++    timeout(Duration::from_secs(5), ask).await.ok().flatten()
++}

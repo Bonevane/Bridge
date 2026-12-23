@@ -90,6 +90,13 @@ class BleLink(private val context: Context) {
         const val TYPE_ART: Byte = 10
         /** Authenticator codes, in answer to "codes": see [Codes.authenticator]. */
         const val TYPE_CODES: Byte = 11
+        /** The lock screen's wallpaper, in answer to "wallpaper": see [LockPicture]. */
+        const val TYPE_WALLPAPER: Byte = 13
+
+        /** Files shared to Bridge are waiting: "<count>\t<bytes>\t<first name>", see [SharedFiles]. */
+        const val TYPE_SHARED: Byte = 12
+        /** Part of a copied picture, both ways (see [PictureParts]). Only for a computer that said "pictures on". */
+        const val TYPE_PICTURE: Byte = 14
 
         /** Conservative: the default ATT MTU is 23, of which 3 bytes are overhead. */
         private const val MIN_PAYLOAD = 20
@@ -124,10 +131,15 @@ class BleLink(private val context: Context) {
         var pendingNonce: String? = null
         var crypto: Pairing.SessionCrypto? = null
         var mtuPayload = mtus[device] ?: MIN_PAYLOAD
-        /** Reassembly buffer for messages coming in. */
-        val inbox = java.io.ByteArrayOutputStream()
+        /** Reassembly buffers for messages coming in, by type: a command may arrive between the pieces of a picture. */
+        val inboxes = HashMap<Byte, java.io.ByteArrayOutputStream>()
         /** Chunks waiting to go out; BLE only allows one notification in flight per link. */
         val outbox = ArrayDeque<ByteArray>()
+        /** A picture's parts: whole messages that wait until nothing else has to go out. */
+        val pictures = ArrayDeque<ByteArray>()
+        /** Whether it wants pictures copied here, and the one it's sending. */
+        @Volatile var wantsPictures = false
+        val picture = PictureParts()
         val sending = AtomicBoolean(false)
         /** When `sending` was last set, so a lost onNotificationSent can't wedge the queue for good. */
         @Volatile var sendingSince = 0L
@@ -439,6 +451,7 @@ class BleLink(private val context: Context) {
             TYPE_STATUS,
             "daemon=${if (daemon) 1 else 0}" +
                 " tunnel=${if (TunnelState.tunnelOn) 1 else 0}" +
+                " ready=${if (TunnelState.tunnelOn && TunnelState.ready) 1 else 0}" +
                 " keep=${if (Prefs.keepReady(context)) 1 else 0}" +
                 " keepAt=${Prefs.keepReadyAt(context)}" +
                 " paused=${if (paused) 1 else 0}" +
@@ -461,8 +474,21 @@ class BleLink(private val context: Context) {
                 // How a renewal is going, which is all a computer's Renew button can show.
                 " keyrenew=${KeyKeeper.renewReport()}" +
                 // "Share codes with computers": whether the Codes window may ask.
-                " codes=${if (Prefs.shareCodes(context)) 1 else 0}"
+                " codes=${if (Prefs.shareCodes(context)) 1 else 0}" +
+                // "Open apps while locked", for the computers' settings to show.
+                " applock=${if (Prefs.appsWhileLocked(context)) 1 else 0}" +
+                // Changes when the wallpaper does: a computer that has another
+                // one asks for the picture (see [LockPicture]).
+                " wall=${LockPicture.id(context)}" +
+                // Takes copied pictures over Bluetooth.
+                " pics=1"
         )
+    }
+
+    fun announceShared() = peers.values.filter { it.verified }.forEach { announceSharedTo(it) }
+
+    private fun announceSharedTo(peer: Peer) {
+        SharedFiles.announcement(peer.name)?.let { sendTo(peer, TYPE_SHARED, it) }
     }
 
     private fun sendIcon(pkg: String) {
@@ -488,11 +514,33 @@ class BleLink(private val context: Context) {
         for (peer in peers.values) if (peer.verified) sendTo(peer, type, text)
     }
 
+    val wantsPictures: Boolean get() = peers.values.any { it.verified && it.wantsPictures }
+
+    /** A copied picture for every computer that wants it, except the one it came from. */
+    private fun sendPicture(mime: String, bytes: ByteArray, from: Peer? = null) {
+        val parts = PictureParts.split(mime, bytes)
+        for (peer in peers.values) {
+            if (peer === from || !peer.verified || !peer.wantsPictures) continue
+            synchronized(peer.pictures) { peer.pictures.clear(); peer.pictures.addAll(parts) }   // a newer copy replaces an older one
+            TunnelState.log("Picture (${bytes.size / 1024} KB) on its way to the ${peer.label}")
+            pump(peer)
+        }
+    }
+
+    fun sendPicture(mime: String, bytes: ByteArray) = sendPicture(mime, bytes, null)
+
     /** Queues one message for one computer, split into MTU-sized chunks. */
     private fun sendTo(peer: Peer, type: Byte, text: String) {
+        enqueue(peer, type, text)
+        pump(peer)
+    }
+
+    private fun enqueue(peer: Peer, type: Byte, text: String) = enqueue(peer, type, text.toByteArray())
+
+    private fun enqueue(peer: Peer, type: Byte, message: ByteArray) {
         if (!peer.verified && type != TYPE_AUTH) return      // strangers hear only the challenge
         // Through the plain door, everything after the handshake is ciphertext.
-        val bytes = peer.crypto?.takeIf { peer.verified }?.seal(text.toByteArray()) ?: text.toByteArray()
+        val bytes = peer.crypto?.takeIf { peer.verified }?.seal(message) ?: message
         val room = peer.mtuPayload - 2      // type + "more" flag
         synchronized(peer.outbox) {
             if (bytes.isEmpty()) peer.outbox.add(byteArrayOf(type, 0))
@@ -504,7 +552,6 @@ class BleLink(private val context: Context) {
                 offset += size
             }
         }
-        pump(peer)
     }
 
     @SuppressLint("MissingPermission")
@@ -520,7 +567,11 @@ class BleLink(private val context: Context) {
         }
         if (!peer.sending.compareAndSet(false, true)) return
         peer.sendingSince = System.currentTimeMillis()
-        val chunk = synchronized(peer.outbox) { peer.outbox.poll() }
+        var chunk = synchronized(peer.outbox) { peer.outbox.poll() }
+        if (chunk == null) synchronized(peer.pictures) { peer.pictures.poll() }?.let {
+            enqueue(peer, TYPE_PICTURE, it)
+            chunk = synchronized(peer.outbox) { peer.outbox.poll() }
+        }
         val characteristic = peer.characteristic
         if (chunk == null || characteristic == null) { peer.sending.set(false); return }
         val ok = runCatching {
@@ -539,6 +590,12 @@ class BleLink(private val context: Context) {
             peer.sending.set(false)
             if (synchronized(peer.outbox) { peer.outbox.isNotEmpty() }) pump(peer)
         }
+    }
+
+    private fun packetSize(device: BluetoothDevice, mtu: Int) {
+        val payload = (mtu - 3).coerceIn(MIN_PAYLOAD, MAX_PAYLOAD)
+        mtus[device] = payload
+        peers[device]?.mtuPayload = payload
     }
 
     // MARK: - Connection parameters
@@ -599,7 +656,16 @@ class BleLink(private val context: Context) {
             override fun onConnectionStateChange(gatt: BluetoothGatt, status: Int, newState: Int) {
                 if (newState == BluetoothProfile.STATE_CONNECTED) {
                     gatt.requestConnectionPriority(BluetoothGatt.CONNECTION_PRIORITY_BALANCED)
+                    // How much fits in one packet. The computer settles that once,
+                    // when it connects; when this app restarts under a connection
+                    // that stays up (every update), the new one never hears of it
+                    // and sent everything 18 bytes at a time. Asking gets the answer.
+                    gatt.requestMtu(517)
                 }
+            }
+
+            override fun onMtuChanged(gatt: BluetoothGatt, mtu: Int, status: Int) {
+                if (status == BluetoothGatt.GATT_SUCCESS) packetSize(device, mtu)
             }
         }, BluetoothDevice.TRANSPORT_LE)
     }
@@ -747,9 +813,7 @@ class BleLink(private val context: Context) {
             }
 
             override fun onMtuChanged(device: BluetoothDevice, mtu: Int) {
-                val payload = (mtu - 3).coerceIn(MIN_PAYLOAD, MAX_PAYLOAD)
-                mtus[device] = payload
-                peers[device]?.mtuPayload = payload
+                packetSize(device, mtu)
             }
         })
 
@@ -758,15 +822,15 @@ class BleLink(private val context: Context) {
         if (chunk.size < 2) return
         val type = chunk[0]
         val more = chunk[1] == 1.toByte()
-        peer.inbox.write(chunk, 2, chunk.size - 2)
+        val inbox = peer.inboxes.getOrPut(type) { java.io.ByteArrayOutputStream() }
+        inbox.write(chunk, 2, chunk.size - 2)
         if (more) return
-        val raw = peer.inbox.toByteArray()
-        peer.inbox.reset()
-        val message = if (peer.verified && peer.crypto != null) {
-            val plain = peer.crypto?.open(raw)
-            if (plain == null) { TunnelState.log("Bluetooth: dropped a message that didn't decrypt"); return }
-            String(plain)
-        } else String(raw)
+        val raw = inbox.toByteArray()
+        inbox.reset()
+        val plain = if (peer.verified && peer.crypto != null) {
+            peer.crypto?.open(raw) ?: run { TunnelState.log("Bluetooth: dropped a message that didn't decrypt"); return }
+        } else raw
+        val message = if (type == TYPE_PICTURE) "" else String(plain)
         if (!peer.verified) {
             // Only the answer to our challenge gets through: "auth <hmac> <their nonce>".
             val words = message.trim().split(' ')
@@ -802,11 +866,28 @@ class BleLink(private val context: Context) {
                     TunnelState.log("Mac asked for the tunnel over Bluetooth")
                     TunnelService.setTunnel(context, true, remember = false)
                 }
-                "tunnel off" -> {
+                // A computer closing what it opened for a session. Not when Anywhere
+                // was chosen since: then the tunnel is there to stay.
+                "tunnel off" -> if (Prefs.tunnelEnabled(context)) {
+                    TunnelState.log("A computer is done with the tunnel; it stays on (Anywhere)")
+                } else {
                     TunnelState.log("Mac turned the tunnel off over Bluetooth")
                     TunnelService.setTunnel(context, false, remember = false)
                 }
+                // The Anywhere switch in a computer's menu: the mode itself, as
+                // if chosen on this screen, not just the tunnel for a session.
+                "mode anywhere", "mode nearby" -> {
+                    val anywhere = message.trim().endsWith("anywhere")
+                    TunnelState.log("A computer switched the phone to ${if (anywhere) "Anywhere" else "Nearby"}")
+                    Prefs.setTunnelEnabled(context, anywhere)
+                    TunnelService.setTunnel(context, anywhere)
+                }
+                "pause" -> Thread({ TunnelService.current?.policy?.pause(15); sendStatus() }, "pause").start()
+                "resume" -> Thread({ TunnelService.current?.policy?.resume(); sendStatus() }, "resume").start()
                 "status" -> sendStatus()        // probes, and "what's your state?"
+                "wallpaper" -> Thread({
+                    LockPicture.message(context)?.let { sendTo(peer, TYPE_WALLPAPER, it) }
+                }, "wallpaper").start()
                 // The Codes window: Authenticator's codes, read by the helper (a few seconds).
                 "codes" -> Thread({
                     sendTo(peer, TYPE_CODES, Codes.authenticator(context, "the ${peer.name ?: peer.label}"))
@@ -842,6 +923,7 @@ class BleLink(private val context: Context) {
                         peer.name = rest.substringAfter(' ', "").trim().take(60).ifEmpty { null }
                         peer.name?.let { Prefs.rememberComputer(context, it, peer.platform) }
                         updateConnected()
+                        announceSharedTo(peer)      // shared while no computer was near
                     }
                     // "reply 12 On my way": answer notification 12 through its
                     // own Reply action. The text is the rest of the line.
@@ -892,11 +974,24 @@ class BleLink(private val context: Context) {
                     message.trim() == "renew key" -> {
                         if (!KeyKeeper.renew(context, reason = "asked by the ${peer.label}")) sendStatus()
                     }
+                    // "pictures on": this computer takes pictures copied here.
+                    message.startsWith("pictures") -> peer.wantsPictures = message.trim().endsWith(" on")
                     message.startsWith("macapps") ->
                         NotificationFilter.setOpenOnMac(message.removePrefix("macapps").trim().split(' ').filter { it.isNotEmpty() })
                     else -> TunnelState.log("Unknown Bluetooth command: $message")
                 }
             }
+            return
+        }
+        if (type == TYPE_PICTURE) {
+            val (mime, bytes) = peer.picture.add(plain) ?: return
+            Thread({
+                val problem = ClipImage.put(context, mime, bytes)
+                TunnelState.log(if (problem == null) "Picture from the ${peer.label} over Bluetooth" else "Picture from the ${peer.label}: $problem")
+                if (problem == null && peers.values.any { it !== peer && it.verified && it.wantsPictures }) {
+                    ClipImage.last(context)?.let { (m, b) -> PictureWatcher.smaller(m, b) }?.let { (m, b) -> sendPicture(m, b, from = peer) }
+                }
+            }, "picture").start()
             return
         }
         if (type == TYPE_CLIPBOARD) {

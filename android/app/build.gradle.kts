@@ -26,8 +26,8 @@ android {
         applicationId = "com.bonevane.bridge"
         minSdk = 30
         targetSdk = 35
-        versionCode = 10
-        versionName = "0.3.6"
+        versionCode = 11
+        versionName = "0.4.0"
         // The bundled dumbpipe binary is arm64 only (every modern phone, including your Pixel).
         ndk { abiFilters += "arm64-v8a" }
     }
@@ -63,6 +63,10 @@ android {
     buildFeatures {
         compose = true
     }
+
+    // Something the oldest supported Android doesn't have stops the build: it
+    // would only show up as a crash on phones nobody here owns.
+    lint { fatal += "NewApi" }
 
     packaging {
         jniLibs {

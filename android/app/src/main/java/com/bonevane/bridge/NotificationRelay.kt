@@ -62,6 +62,20 @@ class NotificationService : NotificationListenerService() {
             .getOrElse { "the app refused it (${it.message})" }
     }
 
+    /** Does what tapping it does; the app itself if it has no tap action. Null if that worked, else why not. */
+    fun open(from: android.app.Activity, key: String): String? {
+        val sbn = runCatching { getActiveNotifications(arrayOf(key)) }.getOrNull()?.firstOrNull()
+        val tap = sbn?.notification?.contentIntent
+        return runCatching {
+            if (tap != null) tap.send(from, 0, null, null, null, null, OpenNotificationActivity.options())
+            else {
+                val pkg = key.split('|').getOrNull(1) ?: return "it's gone from the phone"   // "0|com.whatsapp|1|tag|10201"
+                from.startActivity(packageManager.getLaunchIntentForPackage(pkg) ?: return "its app can't be opened")
+            }
+            null
+        }.getOrElse { it.message ?: "refused" }
+    }
+
     fun dismiss(key: String) {
         runCatching { cancelNotification(key) }
     }
@@ -153,7 +167,13 @@ object NotificationRelay {
         override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, Int>) = size > 300
     }
     private val keysById = HashMap<Int, String>()
-    private var nextId = 1
+    /**
+     * Starts at the clock, not at 1: this is only in memory, and a computer may
+     * still show notifications from before Bridge last restarted. With numbers
+     * used again, a reply or a click on an old one could reach a different chat.
+     * (Seconds since 2025: fits an Int, and no phone gets one a second for long.)
+     */
+    private var nextId = (System.currentTimeMillis() / 1000 - 1_735_689_600L).toInt().coerceAtLeast(1)
 
     @Synchronized private fun idFor(key: String): Int =
         idsByKey.getOrPut(key) { nextId++.also { keysById[it] = key } }.also {

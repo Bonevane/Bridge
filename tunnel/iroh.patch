@@ -1,0 +1,17 @@
+--- a/src/net_report.rs
++++ b/src/net_report.rs
+@@ -814,6 +814,14 @@
+             {
+                 r.preferred_relay = prev_relay;
+             }
++        }
++
++        // Bridge: a relay without QUIC is Bridge's own. It is home for as long as
++        // it is in the map, whatever the others measure; dumbpipe takes it out
++        // when it doesn't work (see relays.rs there).
++        let ours = self.relay_map.relays::<Vec<_>>();
++        if let Some(ours) = ours.iter().find(|relay| relay.quic.is_none()) {
++            r.preferred_relay = Some(ours.url.clone());
+         }
+ 
+         self.reports.prev.insert(now, r.clone());

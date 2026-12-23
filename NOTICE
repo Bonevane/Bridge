@@ -11,20 +11,23 @@ Bridge includes code adapted from:
   from manager/src/main/java/moe/shizuku/manager/adb/.
 
 - scrcpy (https://github.com/Genymobile/scrcpy), Apache License 2.0
-  Copyright Romain Vimont and contributors. The phone runs an unmodified
-  scrcpy-server (fetched by android/scripts/fetch-scrcpy-server.sh) for
-  capture and input; the Mac speaks its stream protocol.
+  Copyright Romain Vimont and contributors. The phone runs
+  scrcpy-server for capture and input, with a small change to which sounds
+  it takes (android/scripts/scrcpy-server.patch); the computers speak its
+  stream protocol.
 
 - dumbpipe and iroh (https://github.com/n0-computer), MIT or Apache License 2.0
-  Copyright n0, inc. The phone bundles an unmodified dumbpipe binary
-  (android/scripts/fetch-dumbpipe.sh) for the tunnel.
+  Copyright n0, inc. Bridge bundles dumbpipe for the tunnel, with
+  small changes to dumbpipe and iroh that make them use Bridge's own relay
+  (tunnel/*.patch). That relay runs an unmodified iroh-relay (relay/).
 
 - Google Sans Flex (https://github.com/googlefonts/googlesans-flex), SIL Open
   Font License 1.1. Copyright 2015 The Google Sans Flex Authors. The phone
-  app bundles the font unmodified (android/app/src/main/res/font), and so does
-  the Windows client (windows/ui/fonts, built into Bridge.exe); the licence
-  ships with each (android/app/src/main/assets/licenses, and
-  GoogleSansFlex-OFL.txt beside Bridge.exe). "Google Sans Flex" is
+  app bundles the font unmodified (android/app/src/main/res/font), and so do
+  the Mac app (Contents/Resources) and the Windows client (windows/ui/fonts,
+  built into Bridge.exe); the licence ships with each
+  (android/app/src/main/assets/licenses, and GoogleSansFlex-OFL.txt in the
+  Mac app's Resources and beside Bridge.exe). "Google Sans Flex" is
   a trademark of Google LLC; Bridge isn't affiliated with Google.
 
 - Material Symbols (https://fonts.google.com/icons), Apache License 2.0

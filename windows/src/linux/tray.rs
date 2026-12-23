@@ -3,11 +3,11 @@
 //! [available] tells the app not to hide into something that isn't there.
 
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{channel, Receiver, Sender};
 
 use ksni::blocking::{Handle, TrayMethods};
 use ksni::menu::{MenuItem, StandardItem};
 
+use crate::event::tray;
 pub use crate::event::TrayAction;
 
 static AVAILABLE: AtomicBool = AtomicBool::new(false);
@@ -17,14 +17,12 @@ pub fn available() -> bool {
     AVAILABLE.load(Ordering::SeqCst)
 }
 
-struct BridgeTray {
-    tx: Sender<TrayAction>,
-}
+struct BridgeTray;
 
 fn item(label: &str, action: TrayAction) -> MenuItem<BridgeTray> {
     StandardItem {
         label: label.into(),
-        activate: Box::new(move |t: &mut BridgeTray| { let _ = t.tx.send(action); }),
+        activate: Box::new(move |_: &mut BridgeTray| tray(action)),
         ..Default::default()
     }
     .into()
@@ -33,7 +31,9 @@ fn item(label: &str, action: TrayAction) -> MenuItem<BridgeTray> {
 impl ksni::Tray for BridgeTray {
     fn id(&self) -> String { "bridge".into() }
     fn title(&self) -> String { "Bridge".into() }
-    fn activate(&mut self, _x: i32, _y: i32) { let _ = self.tx.send(TrayAction::Open); }
+    // GNOME's tray extension opens the menu on a click and calls this on a
+    // double click; everyone else calls it on a click.
+    fn activate(&mut self, x: i32, y: i32) { tray(TrayAction::Icon(x, y, 1, 1)); }
     fn icon_pixmap(&self) -> Vec<ksni::Icon> {
         let img = image::load_from_memory(include_bytes!("../../assets/icon-32.png")).expect("tray icon png").into_rgba8();
         let (width, height) = img.dimensions();
@@ -44,7 +44,7 @@ impl ksni::Tray for BridgeTray {
     fn menu(&self) -> Vec<MenuItem<Self>> {
         vec![
             item("Open Bridge", TrayAction::Open),
-            item("Settings…", TrayAction::Settings),
+            item("About Bridge", TrayAction::About),
             MenuItem::Separator,
             item("Quit Bridge", TrayAction::Quit),
         ]
@@ -57,30 +57,24 @@ impl ksni::Tray for BridgeTray {
 }
 
 pub struct Tray {
-    actions: Receiver<TrayAction>,
     _handle: Option<Handle<BridgeTray>>,
 }
 
 impl Tray {
     pub fn new() -> Tray {
-        let (tx, actions) = channel();
         // A plain spawn fails when the desktop has no tray, which is the only
         // way to find out at the start: watcher_online is for coming *back*.
-        let handle = match (BridgeTray { tx: tx.clone() }).spawn() {
+        let handle = match BridgeTray.spawn() {
             Ok(handle) => {
                 AVAILABLE.store(true, Ordering::SeqCst);
                 Some(handle)
             }
             Err(e) => {
-                crate::log!("", "no tray on this desktop ({e}); closing the window leaves Bridge running");
+                crate::log!("", "no tray on this desktop ({e}); Bridge opens as an ordinary window");
                 // Keep the icon ready in case one appears (the extension gets enabled).
-                BridgeTray { tx }.assume_sni_available(true).spawn().ok()
+                BridgeTray.assume_sni_available(true).spawn().ok()
             }
         };
-        Tray { actions, _handle: handle }
-    }
-
-    pub fn poll(&self) -> Option<TrayAction> {
-        self.actions.try_recv().ok()
+        Tray { _handle: handle }
     }
 }

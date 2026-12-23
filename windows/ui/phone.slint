@@ -1,0 +1,379 @@
+// The phone window: its apps, files and sign-in codes, one list at a time.
+import { ScrollView, ListView } from "std-widgets.slint";
+import { Theme, Icon, Label, Muted, Card, PillButton, IconButton, SearchField, Dropdown, MenuLine, LinearProgress, SectionTitle, Spinner } from "theme.slint";
+import { PhoneState, FilesState, CodesState, AppsState, FileEntry, CodeItem, AppEntry } from "state.slint";
+
+component SideButton inherits Rectangle {
+    in property <image> icon;
+    in property <string> text;
+    in property <int> section;
+    property <bool> current: PhoneState.section == root.section;
+    height: 38px;
+    border-radius: 19px;
+    background: current ? Theme.primary-container : area.has-hover ? Theme.surface : transparent;
+    accessible-role: tab;
+    accessible-label: root.text;
+    accessible-checked: root.current;
+    Icon { source: root.icon; tint: root.current ? Theme.on-primary-container : Theme.on-surface-variant; x: 12px; }
+    Text {
+        x: 42px; text: root.text; vertical-alignment: center;
+        color: root.current ? Theme.on-primary-container : Theme.on-surface-variant;
+        font-family: Theme.font; font-size: 13.5px; font-weight: 600;
+    }
+    area := TouchArea { clicked => { if (!root.current) { PhoneState.section = root.section; PhoneState.section-changed(root.section); } } }
+}
+
+component Heading inherits Text {
+    color: Theme.on-surface; font-family: Theme.font; font-size: 17px; font-weight: 700;
+    vertical-alignment: center;
+}
+
+// MARK: Apps
+
+component AppsPage inherits VerticalLayout {
+    spacing: 10px;
+    HorizontalLayout {
+        height: 34px;
+        padding-left: 6px;
+        Heading { text: "Apps"; horizontal-stretch: 1; }
+        SearchField { width: 200px; text <=> AppsState.search; edited => { AppsState.search-changed(); } }
+    }
+    if AppsState.problem != "" : Card {
+        HorizontalLayout {
+            padding: 12px;
+            spacing: 10px;
+            VerticalLayout { alignment: center; Icon { source: @image-url("icons/warning.svg"); tint: Theme.warn; width: 18px; height: 18px; } }
+            Muted { text: AppsState.problem; font-size: 13px; color: Theme.on-surface; horizontal-stretch: 1; }
+        }
+    }
+    Card {
+        vertical-stretch: 1;
+        grid := ScrollView {
+            property <int> columns: max(1, floor((self.visible-width - 12px) / 92px));
+            property <length> cell: (self.visible-width - 12px) / self.columns;
+            content-width: self.visible-width;
+            content-height: ceil(AppsState.apps.length / self.columns) * 96px + 12px;
+            for a[i] in AppsState.apps : Rectangle {
+                x: 6px + mod(i, grid.columns) * grid.cell;
+                y: 6px + floor(i / grid.columns) * 96px;
+                width: grid.cell;
+                height: 96px;
+                border-radius: 14px;
+                background: area.pressed ? Theme.surface-highest : area.has-hover ? Theme.surface-high : transparent;
+                accessible-role: button;
+                accessible-label: a.name;
+                if a.has-icon : Image { width: 48px; height: 48px; y: 12px; source: a.icon; image-fit: contain; image-rendering: smooth; }
+                if !a.has-icon : Icon { y: 24px; width: 26px; height: 26px; source: @image-url("icons/smartphone.svg"); }
+                Label { x: 4px; y: 67px; width: parent.width - 8px; text: a.name; font-size: 12px; horizontal-alignment: center; overflow: elide; }
+                area := TouchArea { clicked => { AppsState.open(a.package); } }
+            }
+        }
+        if AppsState.apps.length == 0 && AppsState.status != "" : VerticalLayout {
+            alignment: center;
+            HorizontalLayout {
+                alignment: center;
+                spacing: 8px;
+                VerticalLayout { alignment: center; Spinner {} }
+                Muted { text: AppsState.status; font-size: 13px; vertical-alignment: center; }
+            }
+        }
+    }
+    HorizontalLayout {
+        height: 22px;
+        padding-left: 6px;
+        Muted { text: AppsState.status != "" && AppsState.apps.length > 0 ? AppsState.status : "Each opens in its own window, two at a time."; font-size: 12px; vertical-alignment: center; }
+    }
+}
+
+// MARK: Files
+
+// One file or folder. Its picture is also its tick box: a click there picks
+// it, a click anywhere else opens or downloads it.
+component FileRow inherits Rectangle {
+    in property <FileEntry> entry;
+    in property <bool> enabled: true;
+    callback open();
+    callback pick();
+    height: 46px;
+    Rectangle {
+        x: 5px;
+        width: parent.width - 10px;
+        y: 1px; height: parent.height - 2px;
+        border-radius: 11px;
+        background: entry.picked ? Theme.primary-container : row-area.has-hover && root.enabled ? Theme.surface-high : transparent;
+    }
+    row-area := TouchArea { enabled: root.enabled; clicked => { root.open(); } }
+    HorizontalLayout {
+        padding-left: 12px;
+        padding-right: 16px;
+        spacing: 11px;
+        Rectangle {
+            width: 34px;
+            pick-area := TouchArea { enabled: root.enabled; mouse-cursor: MouseCursor.pointer; clicked => { root.pick(); } }
+            Rectangle {
+                width: 32px; height: 32px;
+                border-radius: 7px;
+                clip: true;
+                if entry.has-thumb : Image { width: 100%; height: 100%; source: entry.thumb; image-fit: cover; }
+                if !entry.has-thumb : Icon { width: 21px; height: 21px; source: entry.is-dir ? @image-url("icons/folder-open.svg") : @image-url("icons/file.svg"); tint: Theme.primary; }
+                if entry.picked || pick-area.has-hover : Rectangle {
+                    background: entry.picked ? Theme.primary : #000000a0;
+                    Icon { width: 18px; height: 18px; source: @image-url("icons/tick.svg"); tint: entry.picked ? Theme.on-primary : white; }
+                }
+            }
+        }
+        VerticalLayout {
+            horizontal-stretch: 1;
+            alignment: center;
+            Label { text: entry.name; font-size: 13.5px; overflow: elide; }
+            if entry.folder != "" : Muted { text: entry.folder; font-size: 11.5px; wrap: no-wrap; overflow: elide; }
+        }
+        Muted { text: entry.date; font-size: 12px; wrap: no-wrap; vertical-alignment: center; }
+        Muted { width: 62px; text: entry.size; font-size: 12px; wrap: no-wrap; vertical-alignment: center; horizontal-alignment: right; }
+        VerticalLayout {
+            alignment: center;
+            Icon { width: 18px; height: 18px; source: entry.is-dir ? @image-url("icons/chevron-right.svg") : @image-url("icons/download.svg"); }
+        }
+    }
+}
+
+component SortMenu inherits IconButton {
+    source: @image-url("icons/sort.svg");
+    hint: "Sort";
+    clicked => { menu.show(); }
+    menu := PopupWindow {
+        x: root.width - self.width;
+        y: root.height + 4px;
+        width: 172px;
+        height: lines.preferred-height;
+        Rectangle {
+            background: Theme.surface-highest;
+            border-radius: 12px;
+            border-width: 1px; border-color: Theme.outline;
+            lines := VerticalLayout {
+                padding: 5px;
+                for k[i] in ["Name", "Date", "Size", "Kind"] : MenuLine {
+                    text: k; ticked: FilesState.sort-key == i;
+                    clicked => { FilesState.sort-key = i; FilesState.sort-changed(); }
+                }
+                Rectangle { height: 11px; Rectangle { height: 1px; background: Theme.outline; } }
+                MenuLine {
+                    text: FilesState.sort-key == 1 ? "Newest first" : FilesState.sort-key == 2 ? "Largest first" : "Z to A";
+                    ticked: FilesState.sort-desc;
+                    clicked => { FilesState.sort-desc = !FilesState.sort-desc; FilesState.sort-changed(); }
+                }
+                MenuLine {
+                    text: "Folders first"; ticked: FilesState.folders-first;
+                    clicked => { FilesState.folders-first = !FilesState.folders-first; FilesState.sort-changed(); }
+                }
+            }
+        }
+    }
+}
+
+component FilesPage inherits VerticalLayout {
+    spacing: 10px;
+    HorizontalLayout {
+        height: 34px;
+        spacing: 6px;
+        if !FilesState.at-top : IconButton { source: @image-url("icons/back.svg"); hint: "Up one folder"; enabled: !FilesState.loading; clicked => { FilesState.up(); } }
+        // Each step of the path jumps straight to that folder.
+        Rectangle {
+            horizontal-stretch: 1;
+            clip: true;
+            HorizontalLayout {
+                alignment: start;
+                padding-left: 2px;
+                for c[i] in FilesState.crumbs : HorizontalLayout {
+                    if i > 0 : Muted { text: "›"; font-size: 15px; vertical-alignment: center; wrap: no-wrap; }
+                    Rectangle {
+                        border-radius: 10px;
+                        background: crumb-area.has-hover && i < FilesState.crumbs.length - 1 ? Theme.surface-high : transparent;
+                        HorizontalLayout {
+                            padding-left: 5px; padding-right: 5px;
+                            Text {
+                                text: c; font-family: Theme.font; vertical-alignment: center;
+                                font-size: i == FilesState.crumbs.length - 1 ? 17px : 13.5px;
+                                font-weight: i == FilesState.crumbs.length - 1 ? 700 : 500;
+                                color: i == FilesState.crumbs.length - 1 ? Theme.on-surface : Theme.on-surface-variant;
+                            }
+                        }
+                        crumb-area := TouchArea { enabled: i < FilesState.crumbs.length - 1 && !FilesState.loading; clicked => { FilesState.crumb(i); } }
+                    }
+                }
+            }
+        }
+        IconButton { source: @image-url("icons/refresh-cw.svg"); icon-size: 18px; hint: "Refresh"; enabled: !FilesState.loading; clicked => { FilesState.refresh(); } }
+        SortMenu {}
+        VerticalLayout {
+            alignment: center;
+            Dropdown { items: ["This folder", "Whole phone"]; current <=> FilesState.scope; changed => { FilesState.scope-changed(FilesState.scope); } }
+        }
+        SearchField {
+            width: 160px;
+            text <=> FilesState.filter;
+            edited(t) => { FilesState.filter-changed(t); }
+            accepted => { FilesState.search(); }
+        }
+    }
+    Card {
+        vertical-stretch: 1;
+        list := ListView {
+            for e[i] in FilesState.entries : FileRow {
+                entry: e;
+                enabled: !FilesState.loading;
+                open => { FilesState.open(i); }
+                pick => { FilesState.pick(i); }
+            }
+        }
+        property <int> first: list.content-y / -46px;
+        property <int> count: list.visible-height / 46px;
+        changed first => { FilesState.first-row = self.first; }
+        changed count => { FilesState.rows-on-screen = self.count; }
+        init => { FilesState.first-row = self.first; FilesState.rows-on-screen = self.count; }
+        if FilesState.dropping : Rectangle {
+            background: #0f1526e0;
+            border-radius: 16px;
+            border-width: 2px;
+            border-color: Theme.primary;
+            VerticalLayout {
+                alignment: center;
+                spacing: 8px;
+                HorizontalLayout { alignment: center; Icon { source: @image-url("icons/arrow-up.svg"); tint: Theme.primary; width: 28px; height: 28px; } }
+                Label { text: "Drop to send here"; font-size: 15px; font-weight: 600; horizontal-alignment: center; }
+            }
+        }
+    }
+    HorizontalLayout {
+        height: 32px;
+        padding-left: 6px;
+        spacing: 8px;
+        if FilesState.loading || FilesState.searching : VerticalLayout { alignment: center; Spinner {} }
+        Muted { text: FilesState.picked > 0 && FilesState.progress < 0 ? FilesState.picked + " picked" : FilesState.status; font-size: 12px; wrap: no-wrap; overflow: elide; vertical-alignment: center; horizontal-stretch: 1; }
+        if FilesState.progress >= 0 : VerticalLayout { alignment: center; LinearProgress { width: 130px; value: FilesState.progress; } }
+        if FilesState.progress >= 0 : PillButton { text: "Cancel"; clicked => { FilesState.cancel-transfer(); } }
+        if FilesState.progress < 0 && FilesState.picked > 0 : HorizontalLayout {
+            spacing: 6px;
+            PillButton { text: "All"; kind: "plain"; enabled: FilesState.picked < FilesState.entries.length; clicked => { FilesState.pick-all(true); } }
+            PillButton { text: "None"; kind: "plain"; clicked => { FilesState.pick-all(false); } }
+            PillButton { text: "Download " + FilesState.picked; kind: "filled"; enabled: !FilesState.loading; clicked => { FilesState.fetch-picked(); } }
+        }
+        if FilesState.progress < 0 && FilesState.picked == 0 : HorizontalLayout {
+            Muted { text: "Saves to"; font-size: 12px; wrap: no-wrap; vertical-alignment: center; }
+            PillButton { text: FilesState.save-to; kind: "plain"; clicked => { FilesState.open-downloads(); } }
+            PillButton { text: "Change…"; kind: "plain"; clicked => { FilesState.choose-folder(); } }
+        }
+    }
+}
+
+// MARK: Auth codes
+
+// A click copies it; Authenticator's also show the seconds they have left.
+component CodeRow inherits Rectangle {
+    in property <CodeItem> item;
+    property <bool> copied: CodesState.copied == item.code;
+    height: 50px;
+    opacity: item.seconds == 0 ? 0.45 : 1;
+    accessible-role: button;
+    accessible-label: item.title + ", " + item.code;
+    Rectangle { x: 5px; width: parent.width - 10px; border-radius: 11px; background: area.has-hover ? Theme.surface-high : transparent; }
+    area := TouchArea { enabled: item.seconds != 0; mouse-cursor: MouseCursor.pointer; clicked => { CodesState.copy(item.code); } }
+    HorizontalLayout {
+        padding-left: 16px;
+        padding-right: 16px;
+        spacing: 12px;
+        if item.seconds < 0 : VerticalLayout {
+            alignment: center;
+            Icon { source: item.mail ? @image-url("icons/mail.svg") : @image-url("icons/message.svg"); tint: Theme.good; width: 19px; height: 19px; }
+        }
+        VerticalLayout {
+            alignment: center;
+            horizontal-stretch: 1;
+            Label { text: item.title; font-size: 13.5px; overflow: elide; }
+            if item.detail != "" : Muted { text: item.detail; font-size: 12px; wrap: no-wrap; overflow: elide; }
+        }
+        Label { text: root.copied ? "Copied" : item.code; color: root.copied ? Theme.good : Theme.on-surface; font-size: root.copied ? 14px : 17px; font-weight: 700; vertical-alignment: center; }
+        if item.seconds >= 0 : Rectangle {
+            width: 24px;
+            Rectangle {
+                width: 24px; height: 24px;
+                border-radius: 12px;
+                border-width: 2px;
+                border-color: item.seconds <= 5 ? Theme.bad : Theme.primary;
+                Text {
+                    text: item.seconds;
+                    font-family: Theme.font; font-size: 10.5px; font-weight: 600;
+                    color: item.seconds <= 5 ? Theme.bad : Theme.on-surface-variant;
+                    horizontal-alignment: center; vertical-alignment: center;
+                }
+            }
+        }
+        if item.seconds < 0 : Rectangle { width: 24px; Icon { source: @image-url("icons/clipboard.svg"); width: 17px; height: 17px; } }
+    }
+}
+
+component CodesPage inherits VerticalLayout {
+    spacing: 10px;
+    HorizontalLayout {
+        height: 34px;
+        padding-left: 6px;
+        spacing: 6px;
+        Heading { text: "Auth Codes"; horizontal-stretch: 1; }
+        IconButton { source: @image-url("icons/refresh-cw.svg"); icon-size: 18px; hint: "Refresh"; enabled: !CodesState.loading; clicked => { CodesState.retry(); } }
+        SearchField { width: 200px; placeholder: "Search accounts"; text <=> CodesState.search; edited(t) => { CodesState.search-changed(t); } }
+    }
+    Card {
+        vertical-stretch: 1;
+        ScrollView {
+            content-width: self.visible-width;
+            VerticalLayout {
+                alignment: start;
+                padding-top: 10px;
+                padding-bottom: 8px;
+                HorizontalLayout { padding-left: 16px; padding-bottom: 3px; SectionTitle { text: "Recent"; } }
+                if CodesState.recent.length == 0 : HorizontalLayout { padding: 16px; padding-top: 4px; Muted { text: CodesState.recent-empty; font-size: 12.5px; } }
+                for c in CodesState.recent : CodeRow { item: c; }
+                HorizontalLayout { padding-left: 16px; padding-top: 10px; padding-bottom: 3px; SectionTitle { text: "Authenticator"; } }
+                if CodesState.auth-note != "" : HorizontalLayout {
+                    padding-left: 16px; padding-right: 16px; padding-top: 4px;
+                    spacing: 9px;
+                    if CodesState.loading : VerticalLayout { alignment: start; Spinner {} }
+                    Muted { text: CodesState.auth-note; font-size: 12.5px; horizontal-stretch: 1; vertical-alignment: center; }
+                    if CodesState.can-retry : VerticalLayout { alignment: center; PillButton { text: "Try Again"; clicked => { CodesState.retry(); } } }
+                }
+                if CodesState.auth-note == "" : VerticalLayout { for c in CodesState.accounts : CodeRow { item: c; } }
+            }
+        }
+    }
+    HorizontalLayout { height: 22px; padding-left: 6px; Muted { text: "Click a code to copy it."; font-size: 12px; vertical-alignment: center; } }
+}
+
+export component PhoneWindow inherits Window {
+    title: "Bridge";
+    icon: @image-url("../assets/icon-256.png");
+    preferred-width: 780px;
+    preferred-height: 520px;
+    min-width: 640px;
+    min-height: 360px;
+    background: Theme.background;
+    default-font-family: Theme.font;
+    HorizontalLayout {
+        padding: 12px;
+        padding-top: 8px;
+        spacing: 12px;
+        VerticalLayout {
+            width: 150px;
+            alignment: start;
+            spacing: 3px;
+            SideButton { section: 0; icon: @image-url("icons/apps.svg"); text: "Apps"; }
+            SideButton { section: 1; icon: @image-url("icons/folder-open.svg"); text: "Files"; }
+            SideButton { section: 2; icon: @image-url("icons/shield-lock.svg"); text: "Auth Codes"; }
+        }
+        Rectangle {
+            horizontal-stretch: 1;
+            if PhoneState.section == 0 : AppsPage { width: 100%; height: 100%; }
+            if PhoneState.section == 1 : FilesPage { width: 100%; height: 100%; }
+            if PhoneState.section == 2 : CodesPage { width: 100%; height: 100%; }
+        }
+    }
+}

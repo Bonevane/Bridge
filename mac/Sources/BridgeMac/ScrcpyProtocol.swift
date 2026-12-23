@@ -2,7 +2,7 @@ import Foundation
 
 /// Encoders for scrcpy's control messages (client → server), matching
 /// server/src/main/java/com/genymobile/scrcpy/control/ControlMessageReader.java
-/// in scrcpy 4.1. Everything is big-endian.
+/// in scrcpy 5.2. Everything is big-endian.
 enum ScrcpyProtocol {
     // Message types
     static let injectKeycode: UInt8 = 0
@@ -72,10 +72,10 @@ enum ScrcpyProtocol {
         return [injectText] + be(Int32(bytes.count)) + bytes
     }
 
-    /// Push text to the phone's clipboard (paste=false: set only, don't auto-paste).
-    static func clipboard(_ text: String, sequence: UInt64 = 0) -> [UInt8] {
+    /// Push text to the phone's clipboard (paste=false: set only; true: the phone then presses Paste).
+    static func clipboard(_ text: String, sequence: UInt64 = 0, paste: Bool = false) -> [UInt8] {
         let bytes = Array(text.utf8)
-        return [setClipboard] + be(sequence) + [0] + be(UInt32(bytes.count)) + bytes
+        return [setClipboard] + be(sequence) + [paste ? 1 : 0] + be(UInt32(bytes.count)) + bytes
     }
 
     /// Ask the phone to send its current clipboard back (arrives as a device message).
@@ -83,6 +83,12 @@ enum ScrcpyProtocol {
 
     static func back(down: Bool) -> [UInt8] { [backOrScreenOn, down ? actionDown : actionUp] }
     static func displayPower(on: Bool) -> [UInt8] { [setDisplayPower, on ? 1 : 0] }
+    /// Opens an app on the stream's own screen (scrcpy START_APP: a length byte and the package).
+    static func startApp(_ package: String) -> [UInt8] {
+        let name = Array(package.utf8.prefix(255))
+        return [16, UInt8(name.count)] + name
+    }
+
     static func simple(_ type: UInt8) -> [UInt8] { [type] }
 
     // MARK: - Helpers
@@ -109,6 +115,7 @@ enum AndroidKey {
     static let home: Int32 = 3
     static let appSwitch: Int32 = 187
     static let power: Int32 = 26
+    static let paste: Int32 = 279
     static let enter: Int32 = 66
     static let del: Int32 = 67
     static let forwardDel: Int32 = 112

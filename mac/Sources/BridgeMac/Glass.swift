@@ -15,7 +15,7 @@ extension View {
             // A full-strength tint turns the panel into a solid slab of colour;
             // glass is meant to be a hint of it, so the colour is heavily diluted.
             let glass = tint.map { Glass.regular.tint($0.opacity(0.22)) } ?? .regular
-            self.glassEffect(glass, in: .rect(cornerRadius: cornerRadius, style: .continuous))
+            clearGlass(glass, cornerRadius)
         } else {
             self.background(
                 RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
@@ -24,125 +24,57 @@ extension View {
         }
     }
 
-    /// An interactive glass surface, for things that respond to the pointer.
-    @ViewBuilder
-    func glassInteractive(cornerRadius: CGFloat = 10, tint: Color? = nil) -> some View {
-        if #available(macOS 26.0, *) {
-            // One expression: a ViewBuilder body can hold declarations, but an
-            // `if` statement inside it is read as a view, not as control flow.
-            let glass = tint.map { Glass.regular.interactive().tint($0) }
-                ?? Glass.regular.interactive()
-            self.glassEffect(glass, in: .rect(cornerRadius: cornerRadius, style: .continuous))
-        } else {
-            self.background(
-                RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
-                    .fill(.quaternary)
-            )
+    /// Glass that blurs half as much as the system's own, which hid too much of
+    /// what's behind. There's no setting for that, but the blur scales with the
+    /// view: so the glass is laid out twice as big and drawn at half size.
+    ///
+    /// The invisible speck of material keeps the glass in its sharper look.
+    /// macOS switches to that as soon as a material shows up anywhere inside
+    /// (a tooltip did, so hovering changed the whole menu).
+    ///
+    /// Not inside a GlassEffectContainer: that draws it over the text.
+    @available(macOS 26.0, *)
+    private func clearGlass(_ glass: Glass, _ cornerRadius: CGFloat) -> some View {
+        // macOS passes clicks on see-through parts of a window to the app behind,
+        // and this glass counts as see-through. The faintest fill stops that.
+        background(Color.black.opacity(0.01), in: RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
+        .background {
+            GeometryReader { place in
+                Color.clear
+                    .frame(width: place.size.width * 2, height: place.size.height * 2)
+                    .overlay(alignment: .topLeading) {
+                        Color.clear.frame(width: 2, height: 2).background(.regularMaterial).opacity(0.01)
+                    }
+                    .glassEffect(glass, in: .rect(cornerRadius: cornerRadius * 2, style: .continuous))
+                    .scaleEffect(0.5, anchor: .topLeading)
+                    .frame(width: place.size.width, height: place.size.height, alignment: .topLeading)
+            }
+            .allowsHitTesting(false)
         }
     }
 
-    /// The main call to action.
+    /// Capsule-shaped buttons, from macOS 14 on.
     @ViewBuilder
-    func glassProminentButton() -> some View {
-        if #available(macOS 26.0, *) {
-            self.buttonStyle(.glassProminent)
-        } else {
-            self.buttonStyle(.borderedProminent)
-        }
-    }
-
-    /// A secondary button that sits on glass.
-    @ViewBuilder
-    func glassButton() -> some View {
-        if #available(macOS 26.0, *) {
-            self.buttonStyle(.glass)
-        } else {
-            self.buttonStyle(.bordered)
-        }
+    func capsuleButton() -> some View {
+        if #available(macOS 14.0, *) { buttonBorderShape(.capsule) } else { self }
     }
 }
 
-/// Groups nearby glass shapes so they blend into each other instead of each
-/// carrying its own separate edge. A plain `VStack` before macOS 26.
-struct GlassGroup<Content: View>: View {
-    var spacing: CGFloat = 10
-    @ViewBuilder var content: Content
+/// The one main button of a panel or window. Drawn here because the system's
+/// goes grey whenever its window isn't the active one, and the menu never is.
+struct PillButtonStyle: ButtonStyle {
+    var quiet = false
+    @Environment(\.isEnabled) private var isEnabled
 
-    var body: some View {
-        if #available(macOS 26.0, *) {
-            GlassEffectContainer(spacing: spacing) { content }
-        } else {
-            content
-        }
-    }
-}
-
-/// Rounds the corners of the window a `MenuBarExtra(.window)` lives in.
-///
-/// SwiftUI gives that panel square corners, which looks wrong next to the
-/// system's own menus. There's no API for it, so this reaches the hosting
-/// NSWindow once the view is in a window and rounds it directly.
-struct RoundedPanelWindow: NSViewRepresentable {
-    var cornerRadius: CGFloat = 14
-
-    func makeNSView(context: Context) -> NSView {
-        let view = NSView(frame: .zero)
-        roundRepeatedly(view)
-        return view
-    }
-
-    func updateNSView(_ view: NSView, context: Context) {
-        roundRepeatedly(view)
-    }
-
-    private func round(_ window: NSWindow?) {
-        guard let window = window else { return }
-        window.isOpaque = false
-        window.backgroundColor = .clear
-        window.hasShadow = true
-        // The square corners come from the panel's backdrop, an
-        // NSVisualEffectView that SwiftUI inserts and that ignores the content
-        // view's own rounding. Round every view in the hierarchy that draws a
-        // background, plus the chain above the content view.
-        if let root = window.contentView?.superview ?? window.contentView {
-            roundBackdrops(in: root)
-        }
-        // Whatever SwiftUI paints behind the panel is opaque and square. Clear it
-        // so the rounded background drawn in the view itself is what shows.
-        window.contentView?.layer?.backgroundColor = NSColor.clear.cgColor
-        // Deliberately no layer cornerRadius here: a layer mask rounds with a
-        // plain circular arc, which clips the continuous (squircle) shape drawn
-        // in SwiftUI and makes the corners look hand-cut. Transparency is all
-        // this needs to do; the shape comes from the view.
-    }
-
-    private func roundBackdrops(in view: NSView) {
-        if let effect = view as? NSVisualEffectView {
-            // Hide SwiftUI's square backdrop entirely; the panel draws its own.
-            effect.isHidden = true
-        }
-        view.subviews.forEach { roundBackdrops(in: $0) }
-    }
-
-    /// A resizable rounded-rectangle mask, the documented way to shape a
-    /// visual-effect view.
-    private static func roundedMask(radius: CGFloat) -> NSImage {
-        let edge = radius * 2 + 1
-        let image = NSImage(size: NSSize(width: edge, height: edge), flipped: false) { rect in
-            NSColor.black.setFill()
-            NSBezierPath(roundedRect: rect, xRadius: radius, yRadius: radius).fill()
-            return true
-        }
-        image.capInsets = NSEdgeInsets(top: radius, left: radius, bottom: radius, right: radius)
-        image.resizingMode = .stretch
-        return image
-    }
-
-    /// The window is rebuilt each time the menu opens, so keep at it briefly.
-    private func roundRepeatedly(_ view: NSView) {
-        for delay in [0.0, 0.05, 0.2, 0.5] {
-            DispatchQueue.main.asyncAfter(deadline: .now() + delay) { round(view.window) }
-        }
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .font(.system(size: 13, weight: .medium))
+            .foregroundStyle(quiet ? AnyShapeStyle(.primary) : AnyShapeStyle(.white))
+            .frame(maxWidth: .infinity).frame(height: 28)
+            .background(quiet ? AnyShapeStyle(Color.primary.opacity(0.18)) : AnyShapeStyle(Color.accentColor), in: Capsule())
+            .brightness(configuration.isPressed ? -0.1 : 0)
+            .opacity(isEnabled ? 1 : 0.5)
+            .contentShape(Capsule())
     }
 }
 

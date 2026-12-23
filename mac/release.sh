@@ -4,7 +4,7 @@
 #   VERSION=0.1.0 SIGN_ID="Bridge Dev" ./release.sh
 set -euo pipefail
 cd "$(dirname "$0")"
-VERSION="${VERSION:-0.3.6}"
+VERSION="${VERSION:-0.4.0}"
 # Releases are signed with the "Bridge Dev" certificate whenever it's in the
 # keychain. Ad-hoc signatures differ on every build, so macOS treated each
 # update as a new app: Keychain prompts for the pairing, Bluetooth asked
@@ -30,7 +30,9 @@ ln -s /Applications "$STAGE/Applications"
 cat > "$STAGE/First launch - read me.txt" <<'TXT'
 Drag Bridge onto Applications.
 
-Bridge isn't notarized by Apple, so the first time, right-click Bridge in
+Bridge isn't notarized by Apple, so macOS stops it the first time. Open it
+once, then go to System Settings > Privacy & Security, scroll down and click
+Open Anyway. On macOS 14 and older you can instead right-click Bridge in
 Applications and choose Open, then Open again. After that it opens normally.
 TXT
 hdiutil create -volname "Bridge $VERSION" -srcfolder "$STAGE" -ov -format UDZO -quiet "build/Bridge-$VERSION.dmg"

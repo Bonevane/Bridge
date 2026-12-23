@@ -23,8 +23,12 @@ object DaemonManager {
      * A genuine helper answers (it proves the secret, see [open]). A port
      * that's merely open isn't enough: after an update the old helper, which
      * can't do the handshake, still holds it, and so could another app.
+     *
+     * Asks again, with more patience, before calling it gone: on a busy phone one
+     * slow answer would tell every computer the clipboard only goes one way.
      */
-    fun isDaemonAlive(): Boolean = probe(timeoutMs = 800) != null
+    fun isDaemonAlive(): Boolean =
+        probe(timeoutMs = 800) != null || (portOpen(DAEMON_PORT) && probe(timeoutMs = 2500) != null)
 
     /** The helper that answers was started from an older install of the app. */
     fun isStale(ctx: Context): Boolean {

@@ -307,17 +307,17 @@ async fn run_link(
                 if !verified {
                     continue; // nothing from an unverified phone counts
                 }
-                let text = match crypto.as_mut() {
+                let message = match crypto.as_mut() {
                     Some(c) => match c.open(&raw) {
-                        Some(p) => String::from_utf8_lossy(&p).into_owned(),
+                        Some(p) => p,
                         None => {
                             crate::log!("bluetooth", "dropped a message that didn't decrypt");
                             continue;
                         }
                     },
-                    None => String::from_utf8_lossy(&raw).into_owned(),
+                    None => raw,
                 };
-                event::deliver(kind, text, events);
+                event::deliver(kind, message, events);
             }
             Some(change) = changes.next() => {
                 if let DeviceEvent::PropertyChanged(DeviceProperty::Connected(false)) = change {

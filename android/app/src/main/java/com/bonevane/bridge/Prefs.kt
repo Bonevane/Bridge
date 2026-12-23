@@ -140,7 +140,23 @@ object Prefs {
     fun quietStatus(ctx: Context): Boolean = prefs(ctx).getBoolean("quietStatus", false)
     fun setQuietStatus(ctx: Context, on: Boolean) = prefs(ctx).edit().putBoolean("quietStatus", on).apply()
 
-    /** Whether the user has ever gone through setup (a ticket exists and the Mac granted the permission). */
+    /** The first-run screens are over: finished, skipped, or from before they existed. */
+    fun onboarded(ctx: Context): Boolean {
+        val p = prefs(ctx)
+        if (!p.contains("onboarded") && setupDone(ctx)) p.edit().putBoolean("onboarded", true).apply()
+        return p.getBoolean("onboarded", false)
+    }
+    fun setOnboarded(ctx: Context) = prefs(ctx).edit().putBoolean("onboarded", true).apply()
+
+    /**
+     * This permission's settings screen was opened from Bridge. Some phones
+     * never report some permissions as granted, so after that Bridge says
+     * "Opened" instead of asking for ever.
+     */
+    fun accessOpened(ctx: Context, id: String): Boolean = prefs(ctx).getBoolean("opened.$id", false)
+    fun setAccessOpened(ctx: Context, id: String) = prefs(ctx).edit().putBoolean("opened.$id", true).apply()
+
+    /** Whether the user has ever gone through setup (a ticket exists and a computer granted the permission). */
     fun setupDone(ctx: Context): Boolean = ticket(ctx) != null && AdbToggle.isGranted(ctx)
 
     // MARK: notification filters
@@ -154,6 +170,13 @@ object Prefs {
      */
     fun shareCodes(ctx: Context): Boolean = prefs(ctx).getBoolean("shareCodes", false)
     fun setShareCodes(ctx: Context, on: Boolean) = prefs(ctx).edit().putBoolean("shareCodes", on).apply()
+
+    /**
+     * "Open apps while locked": computers may open an app in its own window
+     * without this phone being unlocked first. Off by default (see [LockGate]).
+     */
+    fun appsWhileLocked(ctx: Context): Boolean = prefs(ctx).getBoolean("appsWhileLocked", false)
+    fun setAppsWhileLocked(ctx: Context, on: Boolean) = prefs(ctx).edit().putBoolean("appsWhileLocked", on).apply()
 
     /**
      * Until when the main screen obeys START, NEARBY and AUTHORIZE: set by

@@ -69,12 +69,15 @@ pub fn show_phone(n: &crate::protocol::PhoneNotification, events: Sender<Event>)
     } else {
         ""
     };
-    let actions = if n.replyable && n.id != 0 {
-        format!(r#"<actions><input id="reply" type="text" placeHolderContent="Reply"/><action content="Send" arguments="reply" hint-inputId="reply" activationType="foreground"/>{copy}</actions>"#)
-    } else if !copy.is_empty() {
-        format!("<actions>{copy}</actions>")
-    } else {
+    // Opens what it's about, in the phone window. A button, so that clicking
+    // the toast to get rid of it doesn't start mirroring.
+    let open = r#"<action content="Open on phone" arguments="open" activationType="foreground"/>"#;
+    let actions = if n.id == 0 {
         String::new()
+    } else if n.replyable {
+        format!(r#"<actions><input id="reply" type="text" placeHolderContent="Reply"/><action content="Send" arguments="reply" hint-inputId="reply" activationType="foreground"/>{copy}{open}</actions>"#)
+    } else {
+        format!("<actions>{copy}{open}</actions>")
     };
     // App name first, as on the Mac: it's the most useful thing to see.
     let xml = format!(
@@ -115,6 +118,10 @@ fn deliver(xml: &str, id: Option<u32>, events: Option<Sender<Event>>, code: Opti
                 if let Some(code) = &code {
                     let _ = tx.send(Event::ToastCopy(code.clone()));
                 }
+                return Ok(());
+            }
+            if args.Arguments()?.to_string() == "open" {
+                let _ = tx.send(Event::ToastOpen(id));
                 return Ok(());
             }
             if args.Arguments()?.to_string() == "reply" {

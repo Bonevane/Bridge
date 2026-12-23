@@ -4,7 +4,7 @@
 //! and Daemon.authCodes). Only with the phone's "Share codes with computers"
 //! on: the phone sends nothing code-shaped otherwise.
 
-use crate::{CodeItem, CodesWindow};
+use crate::{CodeItem, CodesState, PhoneState, PhoneWindow};
 use slint::ComponentHandle;
 use std::time::{Duration, Instant};
 
@@ -27,7 +27,7 @@ pub enum Load {
 }
 
 pub struct Codes {
-    pub window: CodesWindow,
+    pub window: PhoneWindow,
     pub recent: Vec<RecentCode>,
     /// Authenticator's accounts: its label ("Issuer: account") and code.
     pub accounts: Vec<(String, String)>,
@@ -46,7 +46,7 @@ pub struct Codes {
 }
 
 impl Codes {
-    pub fn new(window: CodesWindow) -> Self {
+    pub fn new(window: PhoneWindow) -> Self {
         Codes {
             window,
             recent: Vec::new(),
@@ -132,11 +132,11 @@ impl Codes {
     }
 
     pub fn visible(&self) -> bool {
-        self.window.window().is_visible()
+        self.window.window().is_visible() && self.window.global::<PhoneState>().get_section() == 2
     }
 
     pub fn render(&self) {
-        let w = &self.window;
+        let w = self.window.global::<CodesState>();
         let recent: Vec<CodeItem> = self
             .recent
             .iter()
@@ -154,9 +154,9 @@ impl Codes {
         w.set_recent(std::rc::Rc::new(slint::VecModel::from(recent)).into());
         w.set_recent_empty(
             if self.sharing {
-                "Codes from texts and email show up here for 10 minutes."
+                "Codes from texts and email show up here"
             } else {
-                "Turn on \u{201c}Share codes with computers\u{201d} in Bridge on your phone to see codes from texts and email here."
+                "Turn on \u{201c}Share codes with computers\u{201d} in Bridge on your phone."
             }
             .into(),
         );
@@ -177,7 +177,7 @@ impl Codes {
         w.set_loading(matches!(self.load, Load::Loading(_)));
         let (note, retry) = match &self.load {
             Load::Failed(why) if self.accounts.is_empty() || why == "off" => (describe(why), why != "off"),
-            Load::Idle | Load::Loading(_) if self.accounts.is_empty() => ("Reading Authenticator on your phone…".to_string(), false),
+            Load::Idle | Load::Loading(_) if self.accounts.is_empty() => ("Reading Authenticator on the phone…".to_string(), false),
             _ if shown == 0 && !needle.is_empty() => (format!("No account matches \u{201c}{}\u{201d}", self.search), false),
             _ => (String::new(), false),
         };
@@ -198,7 +198,7 @@ pub fn spaced(code: &str) -> String {
 
 pub fn describe(why: &str) -> String {
     match why {
-        "off" => "Turn on \u{201c}Share codes with computers\u{201d} in Bridge on your phone, under Banking and security.",
+        "off" => "Turn on \u{201c}Share codes with computers\u{201d} in Bridge on your phone.",
         "helper" => "The phone\u{2019}s helper isn\u{2019}t running. Turn on Keep Ready on the phone, or mirror it once.",
         "noapp" => "Google Authenticator isn\u{2019}t installed on the phone.",
         "nocodes" => "Authenticator didn\u{2019}t show any codes. If it has its own screen lock, Bridge can\u{2019}t read it.",

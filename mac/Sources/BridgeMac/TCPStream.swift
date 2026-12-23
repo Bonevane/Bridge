@@ -36,6 +36,13 @@ final class TCPStream {
         guard rc == 0 else { close(fd); fd = -1; throw StreamError.failed("connect: \(String(cString: strerror(errno)))") }
     }
 
+    /// Reads wait as long as it takes from now on. For streams that are
+    /// rightly quiet for minutes: a still screen, a silent phone.
+    func waitForever() {
+        var tv = timeval(tv_sec: 0, tv_usec: 0)
+        setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
+    }
+
     deinit { closeStream() }
 
     func closeStream() {
@@ -92,13 +99,13 @@ final class TCPStream {
         return Array(out[0..<n])
     }
 
-    func readLine() throws -> String {
+    func readLine(max: Int = 4096) throws -> String {
         var bytes = [UInt8]()
         while true {
             let b = try readExactly(1)[0]
             if b == 10 { break }
             bytes.append(b)
-            if bytes.count > 4096 { throw StreamError.failed("line too long") }
+            if bytes.count > max { throw StreamError.failed("line too long") }
         }
         return String(decoding: bytes, as: UTF8.self)
     }

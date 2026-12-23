@@ -31,6 +31,9 @@ class TunnelService : Service() {
         const val ACTION_START = "com.bonevane.bridge.START"
         const val ACTION_STOP = "com.bonevane.bridge.STOP"
         /** Turns the internet tunnel off but leaves Bluetooth running. */
+        /** Files shared from another app; the intent's clip data carries them (and leave to read them). */
+        const val ACTION_SHARE = "com.bonevane.bridge.SHARE"
+        const val EXTRA_COMPUTER = "computer"
         const val ACTION_TUNNEL = "com.bonevane.bridge.TUNNEL"
         /** "Stop mirroring", from the phone's screen or its notification. */
         const val ACTION_END_SESSIONS = "com.bonevane.bridge.END_SESSIONS"
@@ -84,6 +87,9 @@ class TunnelService : Service() {
                 if (TunnelState.openStreams.get() > 0) {
                     TunnelState.log("$who ended its session; another computer is still mirroring, so the helper and tunnel stay up")
                 } else {
+                    // Apps that had a window of their own close with the session.
+                    DaemonManager.call("CLOSEAPP", timeoutMs = 8_000)
+                    LockGate.forgetClosed()
                     TunnelState.log("$who ended the session: ${DaemonManager.stop(ctx)}")
                     settleTunnelAfterSession(ctx)
                 }
@@ -135,6 +141,7 @@ class TunnelService : Service() {
     var ble: BleLink? = null
         private set
     var clipboard: ClipboardWatcher? = null
+    private var pictures: PictureWatcher? = null
         private set
 
     override fun onBind(intent: Intent?): IBinder? = null
@@ -148,6 +155,7 @@ class TunnelService : Service() {
                 android.content.ComponentName(this, NotificationService::class.java))
         }
         if (intent?.action == ACTION_END_SESSIONS) {
+            TunnelState.userStoppedAt = android.os.SystemClock.elapsedRealtime()
             Thread { TunnelState.log("Stop mirroring: ${DaemonManager.endSessions()}") }.start()
             return START_STICKY
         }
@@ -162,13 +170,32 @@ class TunnelService : Service() {
         goForeground()
         Prefs.setWantRunning(this, true)
         if (!active) launch()
+        if (intent?.action == ACTION_SHARE) {
+            val files = SharedFiles.urisIn(intent)
+            val target = intent.getStringExtra(EXTRA_COMPUTER)
+            Thread {
+                val n = SharedFiles.add(this, files, target)
+                TunnelState.log("$n file(s) shared to Bridge")
+                ble?.announceShared()
+            }.start()
+        }
         if (intent?.action == ACTION_TUNNEL) {
             // No extra means "toggle" (the phone's own button); an extra means the
             // Mac asked for a particular state.
             val on = if (intent.hasExtra(EXTRA_ON)) intent.getBooleanExtra(EXTRA_ON, true)
                      else !TunnelState.tunnelOn
-            if (intent.getBooleanExtra(EXTRA_REMEMBER, true)) Prefs.setTunnelEnabled(this, on)
-            if (on) startTunnel() else stopTunnel()
+            val chosen = intent.getBooleanExtra(EXTRA_REMEMBER, true)
+            if (chosen) Prefs.setTunnelEnabled(this, on)
+            if (chosen && TunnelState.mirroring) {
+                // The session needs the tunnel either way; if it's Nearby now,
+                // settleTunnelAfterSession closes it afterwards.
+                TunnelState.log("${if (on) "Anywhere" else "Nearby"} from now on; the session goes on")
+                ble?.sendStatus()
+            } else if (on) {
+                val already = tunnelActive
+                startTunnel()
+                if (already) ble?.sendStatus()      // the mode may be news to the computers
+            } else stopTunnel()
         }
         return START_STICKY
     }
@@ -222,7 +249,7 @@ class TunnelService : Service() {
         // (a running service's notification stays visible), so it's gone.
         runCatching { nm.deleteNotificationChannel(QUIET_CHANNEL_ID) }
         val mirroring = TunnelState.mirroring
-        val mode = if (TunnelState.tunnelOn) "Anywhere" else "Nearby"
+        val mode = if (Prefs.tunnelEnabled(this)) "Anywhere" else "Nearby"
         val linked = TunnelState.linkedComputers
         val title = if (mirroring) "Your screen is being shared" else "Bridge · $mode"
         val text = when {
@@ -273,9 +300,12 @@ class TunnelService : Service() {
             runCatching { p.start() }.onFailure { TunnelState.log("Proxy failed: ${it.message}") }
         }
         policy = ReadyPolicy(this).also { it.start() }
+        runCatching { getSystemService(android.net.ConnectivityManager::class.java).registerDefaultNetworkCallback(networkWatch) }
+            .onFailure { TunnelState.log("Can't watch for network changes: ${it.message}") }
         ble = BleLink(this).also { runCatching { it.start() }.onFailure { e -> TunnelState.log("Bluetooth: ${e.message}") } }
         // Copying on the phone reaches the Mac through here (see ClipboardWatcher).
         clipboard = ClipboardWatcher { ble }.also { it.start() }
+        pictures = PictureWatcher { ble }.also { it.start() }
         current = this
         // Bluetooth and the tunnel are independent: with the tunnel off, the
         // phone still mirrors notifications and the clipboard to a nearby Mac,
@@ -289,6 +319,31 @@ class TunnelService : Service() {
         Updater.cleanUp(this)
         Updater.check(this, manual = false)
         Health.changed(this)
+    }
+
+    /**
+     * The tunnel doesn't survive the phone changing network (Wi-Fi off and on,
+     * Wi-Fi to mobile data, a VPN switched on). dumbpipe can't see the change
+     * from inside an Android app: it keeps running, tied to the old network,
+     * and nobody can reach the phone until it's started again. So start it
+     * again. A computer that was connected picks up by itself.
+     */
+    private val networkWatch = object : android.net.ConnectivityManager.NetworkCallback() {
+        private var current: android.net.Network? = null
+        override fun onAvailable(network: android.net.Network) {
+            val changed = current != null && current != network
+            current = network
+            if (!changed) return
+            restartOnNewNetwork.let { mainHandler.removeCallbacks(it); mainHandler.postDelayed(it, 1_000) }
+        }
+    }
+    private val mainHandler = android.os.Handler(android.os.Looper.getMainLooper())
+    @Volatile private var restartNow = false
+    private val restartOnNewNetwork = Runnable {
+        if (!tunnelActive) return@Runnable
+        TunnelState.log("The phone changed network; restarting the tunnel on the new one")
+        restartNow = true                 // the run loop then doesn't wait its 5 s
+        Thread { killDumbpipe() }.start()
     }
 
     @Synchronized private fun startTunnel() {
@@ -372,7 +427,7 @@ class TunnelService : Service() {
 
         while (tunnelActive) {
             if (!binary.exists()) {
-                TunnelState.update("dumbpipe is missing. Run scripts/fetch-dumbpipe.sh and rebuild.", ready = false)
+                TunnelState.update("dumbpipe is missing. Run scripts/build-dumbpipe.sh and rebuild.", ready = false)
                 return
             }
             // The tunnel delivers your computers' streams, each opening with
@@ -410,7 +465,8 @@ class TunnelService : Service() {
                         if (match != null) {
                             TunnelState.ticket = match.value
                             Prefs.setTicket(this, match.value)
-                            TunnelState.update("Ready. Waiting for your Mac.", ready = true)
+                            TunnelState.update("Ready. Waiting for your computer.", ready = true)
+                            ble?.sendStatus()      // a computer may be waiting for exactly this
                         }
                         if (line.contains("Failed to connect to the home relay")) {
                             TunnelState.log("Warning: no relay. Only same-network connections may work.")
@@ -423,6 +479,7 @@ class TunnelService : Service() {
             }
             process = null
             if (!tunnelActive) break
+            if (restartNow) { restartNow = false; continue }
             TunnelState.update("Tunnel stopped. Restarting in 5 seconds...", ready = false)
             try {
                 Thread.sleep(5000)
@@ -441,6 +498,8 @@ class TunnelService : Service() {
         TunnelState.tunnelOn = false
         worker?.interrupt()
         worker = null
+        runCatching { getSystemService(android.net.ConnectivityManager::class.java).unregisterNetworkCallback(networkWatch) }
+        mainHandler.removeCallbacks(restartOnNewNetwork)
         killDumbpipe()
         proxy?.stop()
         proxy = null
@@ -449,6 +508,7 @@ class TunnelService : Service() {
         ble?.stop()
         ble = null
         clipboard?.stop()
+        pictures?.stop()
         clipboard = null
         current = null
         wifiLock?.let { if (it.isHeld) it.release() }

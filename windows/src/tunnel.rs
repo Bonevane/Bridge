@@ -198,6 +198,10 @@ impl Stream {
     }
 
     pub fn read_line(&mut self) -> Result<String> {
+        self.read_long_line(4096)
+    }
+
+    pub fn read_long_line(&mut self, limit: usize) -> Result<String> {
         let mut line = Vec::new();
         let mut byte = [0u8; 1];
         loop {
@@ -209,7 +213,7 @@ impl Stream {
                 break;
             }
             line.push(byte[0]);
-            if line.len() > 4096 {
+            if line.len() > limit {
                 bail!("line too long");
             }
         }
@@ -223,6 +227,11 @@ impl Stream {
 
     pub fn set_timeout(&self, timeout: Duration) {
         let _ = self.inner.set_read_timeout(Some(timeout));
+    }
+
+    /// For streams where silence is normal.
+    pub fn wait_forever(&self) {
+        let _ = self.inner.set_read_timeout(None);
     }
 
     pub fn read_exact(&mut self, buf: &mut [u8]) -> Result<()> {
@@ -240,6 +249,12 @@ impl Stream {
         inner.set_read_timeout(None)?;
         Ok(Stream { inner })
     }
+}
+
+/// Whether dumbpipe is taking connections yet. (Says nothing about the phone.)
+pub fn listening() -> bool {
+    let addr = format!("127.0.0.1:{LOCAL_PORT}").parse().unwrap();
+    TcpStream::connect_timeout(&addr, Duration::from_millis(300)).is_ok()
 }
 
 /// One-line command → one-line reply ("OK …" / "ERR …").

@@ -1,6 +1,5 @@
-// Bridge's own Material 3 look on Windows: the phone app's shapes (28px hero,
-// pill buttons, section titles in the accent colour outside the cards, tiles)
-// in the brand's navy and sky. Fixed dark palette; there's no wallpaper to
+// Bridge's own look on Windows and Linux: the Mac app's layout with the phone
+// app's shapes (cards, pill buttons) in the brand's navy and sky. Fixed dark palette; there's no wallpaper to
 // take dynamic colour from on a PC.
 
 // Google Sans Flex, the phone app's typeface, built into Bridge.exe (build.rs
@@ -8,6 +7,8 @@
 // licence ships beside Bridge.exe. One variable file: Slint picks each weight
 // from its weight axis.
 import "fonts/GoogleSansFlex.ttf";
+// The digits of the phone picture's clock: the same typeface, narrow and round.
+import "fonts/BridgeClock.ttf";
 
 export global Theme {
     // Surfaces
@@ -67,11 +68,10 @@ export component SectionTitle inherits Text {
     font-weight: 600;
 }
 
-// A rounded card. `hero` uses the big radius and a filled container.
+// A rounded card.
 export component Card inherits Rectangle {
-    in property <bool> hero: false;
     in property <color> fill: Theme.surface;
-    border-radius: hero ? 24px : 16px;
+    border-radius: 16px;
     background: fill;
     clip: true;
     VerticalLayout {
@@ -80,130 +80,246 @@ export component Card inherits Rectangle {
     }
 }
 
-// Material 3 pill button: filled, tonal or outlined.
+// A pill button: filled, tonal or plain (just its text, in the accent colour).
 export component PillButton inherits Rectangle {
     in property <string> text;
-    in property <string> kind: "tonal";   // "filled" | "tonal" | "outlined"
-    in property <image> icon;
+    in property <string> kind: "tonal";   // "filled" | "tonal" | "plain"
     in property <bool> enabled: true;
     callback clicked();
-    height: 40px;
-    border-radius: 20px;
+    height: 32px;
+    min-width: label.preferred-width + (kind == "plain" ? 16px : 28px);
+    border-radius: 16px;
     background: kind == "filled" ? Theme.primary : kind == "tonal" ? Theme.secondary-container : transparent;
-    border-width: kind == "outlined" ? 1px : 0;
-    border-color: Theme.outline;
     opacity: enabled ? 1 : 0.45;
-    property <color> fg: kind == "filled" ? Theme.on-primary : kind == "tonal" ? Theme.on-secondary-container : Theme.primary;
+    accessible-role: button;
+    accessible-label: root.text;
+    accessible-action-default => { if (root.enabled) { root.clicked(); } }
     Rectangle {
         border-radius: parent.border-radius;
-        background: area.pressed ? #ffffff22 : area.has-hover ? #ffffff12 : transparent;
+        background: area.pressed ? #ffffff22 : area.has-hover && root.enabled ? #ffffff14 : transparent;
         animate background { duration: 120ms; }
     }
-    HorizontalLayout {
-        alignment: center;
-        spacing: 8px;
-        padding-left: 18px; padding-right: 18px;
-        if icon.width > 0 : VerticalLayout { alignment: center; Icon { source: icon; tint: fg; width: 18px; height: 18px; } }
-        Text { text: root.text; color: fg; font-family: Theme.font; font-size: 13px; font-weight: 600; vertical-alignment: center; }
+    label := Text {
+        text: root.text;
+        color: kind == "filled" ? Theme.on-primary : kind == "tonal" ? Theme.on-secondary-container : Theme.primary;
+        font-family: Theme.font; font-size: 13px; font-weight: 600;
+        horizontal-alignment: center; vertical-alignment: center;
     }
     area := TouchArea { enabled: root.enabled; clicked => { root.clicked(); } }
 }
 
-// Material 3 switch.
+// A round button with only an icon; names itself on hover.
+export component IconButton inherits Rectangle {
+    in property <image> source;
+    in property <string> hint;
+    in property <color> tint: Theme.on-surface-variant;
+    in property <length> icon-size: 20px;
+    in property <bool> enabled: true;
+    out property <bool> has-hover: area.has-hover;
+    in property <angle> turn: 0deg;
+    in property <duration> turn-time: 0ms;
+    callback clicked();
+    width: 34px;
+    height: 34px;
+    border-radius: self.width / 2;
+    background: area.pressed ? Theme.surface-highest : area.has-hover && root.enabled ? Theme.surface-high : transparent;
+    opacity: enabled ? 1 : 0.35;
+    accessible-role: button;
+    accessible-label: root.hint;
+    accessible-action-default => { if (root.enabled) { root.clicked(); } }
+    animate background { duration: 120ms; }
+    Icon {
+        source: root.source; tint: root.tint; width: root.icon-size; height: root.icon-size;
+        transform-rotation: root.turn;
+        animate transform-rotation { duration: root.turn-time; }
+    }
+    area := TouchArea { enabled: root.enabled; clicked => { root.clicked(); } }
+}
+
+// A switch.
 export component Toggle inherits Rectangle {
     in-out property <bool> checked;
     in property <bool> enabled: true;
+    /// Only shows the state; the row it's in takes the click.
+    in property <bool> passive: false;
     callback toggled();
-    width: 52px;
-    height: 32px;
-    border-radius: 16px;
-    background: checked ? Theme.primary : Theme.surface-highest;
-    border-width: checked ? 0 : 2px;
-    border-color: Theme.outline;
+    width: 36px;
+    height: 22px;
+    border-radius: 11px;
+    background: checked ? Theme.primary : Theme.outline;
     opacity: enabled ? 1 : 0.45;
+    accessible-role: switch;
+    accessible-checkable: true;
+    accessible-checked: root.checked;
     animate background { duration: 150ms; }
-    thumb := Rectangle {
-        width: checked ? 24px : 16px;
-        height: self.width;
-        border-radius: self.width / 2;
-        x: checked ? root.width - self.width - 4px : 8px;
-        y: (root.height - self.height) / 2;
-        background: checked ? Theme.on-primary : Theme.on-surface-variant;
-        animate x, width, height { duration: 150ms; easing: ease-out; }
+    Rectangle {
+        width: 16px; height: 16px; border-radius: 8px;
+        x: root.checked ? 17px : 3px;
+        y: 3px;
+        background: root.checked ? Theme.on-primary : #cfd8ee;
+        animate x { duration: 150ms; easing: ease-out; }
     }
-    TouchArea {
+    if !root.passive : TouchArea {
         enabled: root.enabled;
         clicked => { root.checked = !root.checked; root.toggled(); }
     }
 }
 
-// A list tile: icon, title, subtitle, optional trailing content.
+// A search box: a pill with a magnifier, and a cross once there's text in it.
+export component SearchField inherits Rectangle {
+    in property <string> placeholder: "Search";
+    in-out property <string> text <=> input.text;
+    callback edited(string);
+    callback accepted(string);
+    height: 34px;
+    border-radius: 17px;
+    background: Theme.surface-high;
+    border-width: input.has-focus ? 1.5px : 0px;
+    border-color: Theme.primary;
+    TouchArea { mouse-cursor: MouseCursor.text; clicked => { input.focus(); } }
+    Icon { source: @image-url("icons/search.svg"); width: 17px; height: 17px; x: 11px; }
+    Rectangle {
+        x: 34px;
+        width: parent.width - 34px - (input.text == "" ? 12px : 32px);
+        clip: true;
+        if input.text == "" : Text {
+            x: 0; text: root.placeholder; color: Theme.on-surface-variant; font-family: Theme.font; font-size: 13px;
+            width: parent.width; height: parent.height; vertical-alignment: center; overflow: elide;
+        }
+        input := TextInput {
+            x: 0; width: parent.width; height: parent.height;
+            color: Theme.on-surface; font-family: Theme.font; font-size: 13px; vertical-alignment: center;
+            selection-background-color: Theme.primary-container; selection-foreground-color: white;
+            single-line: true;
+            edited => { root.edited(self.text); }
+            accepted => { root.accepted(self.text); }
+        }
+    }
+    if input.text != "" : IconButton {
+        x: root.width - 30px; width: 26px; height: 26px; icon-size: 15px; hint: "Clear";
+        source: @image-url("icons/x.svg");
+        clicked => { input.text = ""; root.edited(""); }
+    }
+}
+
+// One line of a drop-down: a tick if it's the chosen one.
+export component MenuLine inherits Rectangle {
+    in property <string> text;
+    in property <bool> ticked;
+    callback clicked();
+    height: 32px;
+    min-width: label.preferred-width + 52px;
+    border-radius: 8px;
+    background: area.has-hover ? Theme.secondary-container : transparent;
+    if root.ticked : Icon { source: @image-url("icons/tick.svg"); tint: Theme.primary; width: 16px; height: 16px; x: 10px; }
+    label := Text { x: 34px; text: root.text; color: Theme.on-surface; font-family: Theme.font; font-size: 13px; vertical-alignment: center; }
+    area := TouchArea { clicked => { root.clicked(); } }
+}
+
+// A pill that shows the chosen item and drops down the others.
+export component Dropdown inherits Rectangle {
+    in property <[string]> items;
+    in-out property <int> current;
+    callback changed();
+    height: 32px;
+    width: label.preferred-width + 44px;
+    border-radius: 16px;
+    background: area.has-hover ? Theme.surface-highest : Theme.secondary-container;
+    accessible-role: combobox;
+    accessible-value: label.text;
+    label := Text {
+        x: 14px;
+        text: root.items[root.current]; color: Theme.on-secondary-container;
+        font-family: Theme.font; font-size: 13px; font-weight: 550; vertical-alignment: center;
+    }
+    Icon { source: @image-url("icons/chevron-down.svg"); tint: Theme.on-secondary-container; width: 18px; height: 18px; x: root.width - 25px; }
+    area := TouchArea { clicked => { menu.show(); } }
+    menu := PopupWindow {
+        x: root.width - self.width;
+        y: root.height + 4px;
+        width: 156px;
+        height: lines.preferred-height;
+        Rectangle {
+            background: Theme.surface-highest;
+            border-radius: 12px;
+            border-width: 1px; border-color: Theme.outline;
+            lines := VerticalLayout {
+                padding: 5px;
+                for item[i] in root.items : MenuLine {
+                    text: item; ticked: i == root.current;
+                    clicked => { root.current = i; root.changed(); }
+                }
+            }
+        }
+    }
+}
+
+// A settings row: what it is, the one thing worth knowing, and its control.
 //
 // Laid out by hand rather than with a HorizontalLayout: inside one, a
 // wrapping subtitle was measured as a single line, so when the window got
 // narrow its second line spilled out under the row. Here the text column has
 // an explicit width, so its height follows the wrapping and the row grows.
-export component Tile inherits Rectangle {
-    in property <image> icon;
+export component Row inherits Rectangle {
     in property <string> title;
-    in property <string> subtitle;
-    in property <bool> clickable: false;
+    in property <string> detail;
     in property <bool> enabled: true;
-    callback clicked();
-    property <length> text-x: icon.width > 0 ? 52px : 16px;
-    height: max(56px, text.preferred-height + 20px);
-    background: clickable && area.has-hover && enabled ? Theme.surface-high : transparent;
+    in property <bool> first: false;   // no line above it
+    in property <image> icon;
+    in property <color> icon-tint: Theme.warn;
+    property <length> text-x: icon.width > 0 ? 42px : 14px;
+    min-height: max(50px, text.preferred-height + 18px);
     opacity: enabled ? 1 : 0.45;
-    animate background { duration: 120ms; }
-    area := TouchArea { enabled: root.clickable && root.enabled; clicked => { root.clicked(); } }
-    if icon.width > 0 : Icon { source: root.icon; tint: Theme.primary; width: 22px; height: 22px; x: 16px; y: (root.height - self.height) / 2; }
+    if !root.first : Rectangle { x: 14px; y: 0; width: root.width - 28px; height: 1px; background: #ffffff14; }
+    if icon.width > 0 : Icon { source: root.icon; tint: root.icon-tint; width: 18px; height: 18px; x: 14px; }
     text := VerticalLayout {
         x: root.text-x;
         width: max(40px, root.width - root.text-x - trailing.width - 26px);
         height: self.preferred-height;
         y: (root.height - self.height) / 2;
-        spacing: 2px;
-        Label { text: root.title; font-size: 14px; wrap: word-wrap; }
-        if root.subtitle != "" : Muted { text: root.subtitle; }
+        spacing: 1px;
+        Label { text: root.title; font-size: 13.5px; wrap: word-wrap; }
+        if root.detail != "" : Muted { text: root.detail; font-size: 12px; }
     }
-    // Trailing content (a switch, a chevron, a button), centred vertically.
+    // The control (a switch, a button), centred beside both lines.
     trailing := HorizontalLayout {
         width: self.preferred-width;
-        x: root.width - self.width - 12px;
+        x: root.width - self.width - 14px;
         height: root.height;
         alignment: end;
         VerticalLayout { alignment: center; @children }
     }
 }
 
-// Thin divider between tiles in the same card.
-export component Divider inherits Rectangle {
-    height: 1px;
-    background: Theme.surface-highest;
+export component SwitchRow inherits Row {
+    in-out property <bool> checked;
+    callback toggled();
+    Toggle { checked <=> root.checked; enabled: root.enabled; toggled => { root.toggled(); } }
 }
 
-// Segmented control, for the Settings tabs.
+// The Settings window's tabs.
 export component Segmented inherits Rectangle {
     in property <[string]> items;
     in-out property <int> current: 0;
     height: 40px;
     border-radius: 20px;
     background: Theme.surface;
-    border-width: 1px;
-    border-color: Theme.outline;
     HorizontalLayout {
         padding: 3px;
         for item[i] in items : Rectangle {
+            preferred-width: 0px;   // equal tabs, whatever their names
+            min-width: 0px;
+            horizontal-stretch: 1;
             border-radius: 17px;
-            background: i == current ? Theme.secondary-container : transparent;
+            background: i == current ? Theme.primary-container : seg.has-hover ? Theme.surface-high : transparent;
             animate background { duration: 120ms; }
             Text {
                 text: item;
-                color: i == current ? Theme.on-secondary-container : Theme.on-surface-variant;
-                font-family: Theme.font; font-size: 12px; font-weight: 600;
+                color: i == current ? Theme.on-primary-container : Theme.on-surface-variant;
+                font-family: Theme.font; font-size: 13px; font-weight: 600;
                 horizontal-alignment: center; vertical-alignment: center;
             }
-            TouchArea { clicked => { root.current = i; } }
+            seg := TouchArea { clicked => { root.current = i; } }
         }
     }
 }
@@ -221,5 +337,33 @@ export component LinearProgress inherits Rectangle {
         border-radius: parent.border-radius;
         background: Theme.primary;
         animate width { duration: 200ms; }
+    }
+}
+
+// An indeterminate progress bar, for "working" with no percentage.
+export component BusyBar inherits Rectangle {
+    height: 6px;
+    border-radius: 3px;
+    background: Theme.surface-highest;
+    clip: true;
+    Rectangle {
+        width: parent.width * 0.3;
+        height: parent.height;
+        border-radius: 3px;
+        background: Theme.primary;
+        x: (Math.mod(animation-tick() / 1ms, 1400) / 1400) * parent.width * 1.3 - parent.width * 0.3;
+    }
+}
+
+// A small turning ring, beside a line that says what's being waited for.
+export component Spinner inherits Rectangle {
+    width: 16px;
+    height: 16px;
+    Path {
+        width: 100%; height: 100%;
+        viewbox-width: 16; viewbox-height: 16;
+        stroke: Theme.primary; stroke-width: 2px;
+        commands: "M 8 2 A 6 6 0 1 1 2 8";
+        transform-rotation: Math.mod(animation-tick() / 1ms, 900) / 900 * 360deg;
     }
 }

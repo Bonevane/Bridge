@@ -1,78 +1,60 @@
+@file:OptIn(androidx.compose.material3.ExperimentalMaterial3Api::class,
+            androidx.compose.material3.ExperimentalMaterial3ExpressiveApi::class)
+
 package com.bonevane.bridge.ui
 
-import androidx.compose.material.icons.rounded.PlayArrow
-import androidx.compose.material.icons.rounded.Share
-import androidx.compose.material.icons.rounded.Stop
-import androidx.compose.material.icons.rounded.CastConnected
-import androidx.compose.material.icons.rounded.DesktopWindows
-import androidx.compose.foundation.layout.Box
-import androidx.compose.foundation.layout.PaddingValues
-import androidx.compose.material3.Button
-import androidx.compose.material3.ButtonDefaults
-import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.animateDpAsState
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.RowScope
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.rounded.Apps
+import androidx.compose.material.icons.automirrored.rounded.ArrowForward
+import androidx.compose.material.icons.outlined.Info
+import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.Bluetooth
 import androidx.compose.material.icons.rounded.BluetoothDisabled
-import androidx.compose.material.icons.rounded.Bolt
 import androidx.compose.material.icons.rounded.Cable
+import androidx.compose.material.icons.rounded.CastConnected
 import androidx.compose.material.icons.rounded.CheckCircle
-import androidx.compose.material.icons.rounded.ChevronRight
 import androidx.compose.material.icons.rounded.ContentCopy
-import androidx.compose.material.icons.rounded.ExpandLess
-import androidx.compose.material.icons.rounded.ExpandMore
-import androidx.compose.material.icons.rounded.Key
+import androidx.compose.material.icons.rounded.DesktopWindows
 import androidx.compose.material.icons.rounded.Laptop
 import androidx.compose.material.icons.rounded.Lock
-import androidx.compose.material.icons.rounded.NotificationsOff
+import androidx.compose.material.icons.rounded.Notifications
 import androidx.compose.material.icons.rounded.PauseCircle
+import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.Public
 import androidx.compose.material.icons.rounded.RadioButtonUnchecked
-import androidx.compose.material.icons.rounded.Refresh
-import androidx.compose.material.icons.rounded.RestartAlt
-import androidx.compose.material.icons.rounded.VolumeOff
-import androidx.compose.foundation.Image
-import androidx.compose.foundation.layout.aspectRatio
-import androidx.compose.ui.graphics.ColorFilter
-import androidx.compose.ui.res.painterResource
-import com.bonevane.bridge.AdbToggle
-import com.bonevane.bridge.R
-import androidx.lifecycle.Lifecycle
-import androidx.lifecycle.compose.LocalLifecycleOwner
-import androidx.lifecycle.repeatOnLifecycle
-import androidx.compose.material3.LocalTextStyle
-import androidx.compose.ui.unit.TextUnit
-import androidx.compose.animation.fadeIn
-import androidx.compose.animation.fadeOut
-import androidx.compose.animation.expandVertically
-import androidx.compose.animation.shrinkVertically
+import androidx.compose.material.icons.rounded.RemoveCircle
+import androidx.compose.material.icons.rounded.Settings
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CenterAlignedTopAppBar
-import androidx.compose.material3.ExperimentalMaterial3Api
-import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.LoadingIndicator
+import androidx.compose.material3.LocalContentColor
+import androidx.compose.material3.LocalTextStyle
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Scaffold
-import androidx.compose.material3.SegmentedButton
-import androidx.compose.material3.SegmentedButtonDefaults
-import androidx.compose.material3.SingleChoiceSegmentedButtonRow
 import androidx.compose.material3.Surface
-import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
@@ -82,155 +64,203 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.ColorFilter
+import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.clearAndSetSemantics
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.unit.TextUnit
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.lifecycle.repeatOnLifecycle
 import com.bonevane.bridge.Access
+import com.bonevane.bridge.AdbToggle
 import com.bonevane.bridge.DaemonManager
-import com.bonevane.bridge.NotificationFilter
+import com.bonevane.bridge.Health
+import com.bonevane.bridge.NotificationRelay
 import com.bonevane.bridge.Prefs
+import com.bonevane.bridge.R
 import com.bonevane.bridge.TunnelState
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
 
 /**
- * The phone can be in one of three modes, and the whole screen is built
- * around making that obvious:
+ * The phone can be in one of three modes, and the home screen is built around
+ * making that obvious:
  *  - [OFF]: nothing runs. No Bluetooth, no tunnel, no battery cost.
- *  - [NEARBY]: Bluetooth only. Notifications and clipboard reach a Mac in the
- *    same room; costs nothing on the network.
- *  - [ANYWHERE]: Bluetooth plus the internet tunnel, so the Mac can mirror the
- *    phone from any network.
+ *  - [NEARBY]: Bluetooth only. Notifications and clipboard reach a computer in
+ *    the same room; costs nothing on the network.
+ *  - [ANYWHERE]: Bluetooth plus the internet tunnel, so a computer can mirror
+ *    the phone from any network.
  */
 enum class Mode { OFF, NEARBY, ANYWHERE }
 
-/**
- * Bridge's phone screen. Material 3 Expressive the way apps like Wavelet do
- * it: a hero carrying the state, then sections whose titles sit *outside* the
- * group in the accent colour, and whose rows are separate tiles with a hairline
- * of background between them rather than one big card with dividers.
- */
-@OptIn(ExperimentalMaterial3Api::class)
+/** What the screens can ask for; [com.bonevane.bridge.MainActivity] does it. */
+class Actions(
+    val setMode: (Mode) -> Unit,
+    val copyTicket: () -> Unit,
+    val getReady: () -> Unit,
+    val pause: () -> Unit,
+    val resume: () -> Unit,
+    val turnDebuggingOff: () -> Unit,
+    val stopEverything: () -> Unit,
+    val stopMirroring: () -> Unit,
+    val setKeepReady: (Boolean) -> Unit,
+    val setAutostart: (Boolean) -> Unit,
+    val statusNotificationSettings: () -> Unit,
+    val shareLog: () -> Unit,
+    val newIdentity: () -> Unit,
+    val grant: (Access) -> Unit,
+    val appInfo: () -> Unit,
+    val openLink: (String) -> Unit,
+)
+
+/** The helper (a separate process) and USB debugging, as the screen last saw them. */
+class HelperState {
+    /** Null until it has been asked once. */
+    var alive by mutableStateOf<Boolean?>(null)
+    var usbDebugging by mutableStateOf(false)
+    /** Starting takes ~10 s, stopping a couple: a spinner until it's true. */
+    var starting by mutableStateOf(false)
+    var stopping by mutableStateOf(false)
+    var failed by mutableStateOf(false)
+}
+
+private enum class Screen { SETUP, HOME, NOTIFICATIONS, SETTINGS, PERMISSIONS, LOG }
+
+/** Everything the phone app shows. */
 @Composable
-fun BridgeScreen(
-    onModeChange: (Mode) -> Unit,
-    onCopyTicket: () -> Unit,
-    onGetReady: () -> Unit,
-    onPause: () -> Unit,
-    onLockDown: () -> Unit,
-    onStopEverything: () -> Unit,
-    onKeepReadyChange: (Boolean) -> Unit,
-    onAutostartChange: (Boolean) -> Unit,
-    onStatusNotificationSettings: () -> Unit,
-    onStopMirroring: () -> Unit,
-    onResumePause: () -> Unit,
-    onShareLog: () -> Unit,
-    onNewIdentity: () -> Unit,
-    onGrantAccess: (Access) -> Unit,
-    onOpenLink: (String) -> Unit,
-    version: String,
-    isIgnoringBatteryOptimisations: () -> Boolean,
-    accessItems: List<Access>,
-) {
+fun BridgeScreen(actions: Actions, version: String, accessItems: List<Access>) {
     val context = LocalContext.current
     // TunnelState is a plain observable object shared with the service; this
     // turns its listener into Compose state.
-    val tick = remember { mutableIntStateOf(0) }
+    var tick by remember { mutableIntStateOf(0) }
     DisposableEffect(Unit) {
-        val listener: () -> Unit = { tick.intValue++ }
+        val listener: () -> Unit = { tick++ }
         TunnelState.addListener(listener)
         onDispose { TunnelState.removeListener(listener) }
     }
-    tick.intValue   // read it so a listener callback recomposes this screen
-
     val mode = when {
         !TunnelState.running -> Mode.OFF
-        TunnelState.tunnelOn -> Mode.ANYWHERE
+        // The one that was chosen, as the computers show it. Not whether the tunnel
+        // is up: mirroring from Nearby brings it up too, for as long as it lasts.
+        Prefs.tunnelEnabled(context) -> Mode.ANYWHERE
         else -> Mode.NEARBY
     }
-    val ticket = TunnelState.ticket ?: Prefs.ticket(context)
-    var keepReady by remember { mutableStateOf(Prefs.keepReady(context)) }
-    var autostart by remember { mutableStateOf(Prefs.autostart(context)) }
-    var showLog by remember { mutableStateOf(false) }
+    val helper = rememberHelper(tick, mode)
 
-    // The helper is a shell-uid process; the only way to know it's alive is to
-    // knock on its port. Only while this screen is actually in front of you:
-    // a plain LaunchedEffect kept knocking every 5 s for as long as the
-    // screen existed, in the background and with the phone's screen off,
-    // until Bridge was swiped out of recents (measured: 67 hours of it).
-    var helperAlive by remember { mutableStateOf<Boolean?>(null) }
-    // USB debugging on: Off stops Bridge's service but not this, nor the
-    // helper that lives under it, so the Off card offers to end both.
-    var usbDebugging by remember { mutableStateOf(false) }
-    // Stop everything in progress: USB debugging takes a couple of seconds to
-    // go down, so the card waits with a spinner rather than vanishing and
-    // coming back when the next check still finds the helper up.
-    var stopping by remember { mutableStateOf(false) }
-    // "Start it now" in progress: starting the helper takes ~10 s (wireless
-    // debugging, then the helper itself), so the same spinner, until it's up.
-    var startingHelper by remember { mutableStateOf(false) }
-    LaunchedEffect(startingHelper) {
-        if (!startingHelper) return@LaunchedEffect
+    var screen by rememberSaveable { mutableStateOf(if (Prefs.onboarded(context)) Screen.HOME else Screen.SETUP) }
+    var restricted by remember { mutableStateOf<Access?>(null) }
+    val grant: (Access) -> Unit = { access ->
+        if (access.id == "notifications" && Access.mayBeRestricted(context)) restricted = access else actions.grant(access)
+    }
+    fun parent() = when (screen) {
+        Screen.SETUP, Screen.HOME -> null
+        Screen.PERMISSIONS, Screen.LOG -> Screen.SETTINGS
+        else -> Screen.HOME
+    }
+    fun back() { parent()?.let { screen = it } }
+
+    Pages(
+        page = screen,
+        parent = parent(),
+        onBack = { screen = it },
+        deeper = { from, to -> to.ordinal > from.ordinal },
+    ) { shown ->
+        when (shown) {
+            Screen.SETUP -> SetupScreen(tick, accessItems, grant, onDone = { Prefs.setOnboarded(context); screen = Screen.HOME })
+            Screen.HOME -> Home(tick, mode, helper, actions, accessItems, grant,
+                                onNotifications = { screen = Screen.NOTIFICATIONS }, onSettings = { screen = Screen.SETTINGS })
+            Screen.NOTIFICATIONS -> NotificationsPage(tick, ::back)
+            Screen.SETTINGS -> SettingsPage(tick, version, actions, accessItems, ::back,
+                                            onPermissions = { screen = Screen.PERMISSIONS }, onLog = { screen = Screen.LOG })
+            Screen.PERMISSIONS -> PermissionsPage(tick, accessItems, grant, ::back)
+            Screen.LOG -> LogPage(tick, actions, ::back)
+        }
+    }
+    restricted?.let { access ->
+        RestrictedSheet(
+            onOpen = { restricted = null; actions.grant(access) },
+            onAppInfo = { actions.appInfo() },
+            onDismiss = { restricted = null },
+        )
+    }
+}
+
+/**
+ * Watches the helper, a process of its own: the only way to know it's alive is
+ * to knock on its port. Only while this screen is actually in front of you: a
+ * plain LaunchedEffect kept knocking every 5 s for as long as the screen
+ * existed, in the background and with the phone's screen off (measured: 67 hours).
+ */
+@Composable
+private fun rememberHelper(tick: Int, mode: Mode): HelperState {
+    val context = LocalContext.current
+    val helper = remember { HelperState() }
+    suspend fun look() {
+        helper.alive = withContext(Dispatchers.IO) { DaemonManager.isDaemonAlive() }
+        helper.usbDebugging = withContext(Dispatchers.IO) { AdbToggle.isEnabled(context) }
+    }
+    LaunchedEffect(helper.starting) {
+        if (!helper.starting) return@LaunchedEffect
+        helper.failed = false
         for (attempt in 1..30) {
             delay(1_000)
-            helperAlive = withContext(Dispatchers.IO) { DaemonManager.isDaemonAlive() }
-            if (helperAlive == true) break
+            look()
+            if (helper.alive == true) break
         }
-        startingHelper = false
+        helper.failed = helper.alive != true
+        helper.starting = false
     }
-    LaunchedEffect(stopping) {
-        if (!stopping) return@LaunchedEffect
-        // Every half-second until both are down, for up to 10 s.
-        for (attempt in 1..20) {
+    LaunchedEffect(helper.stopping) {
+        if (!helper.stopping) return@LaunchedEffect
+        for (attempt in 1..20) {        // USB debugging takes a couple of seconds to go down
             delay(500)
-            helperAlive = withContext(Dispatchers.IO) { DaemonManager.isDaemonAlive() }
-            usbDebugging = withContext(Dispatchers.IO) { AdbToggle.isEnabled(context) }
-            if (helperAlive != true && !usbDebugging) break
+            look()
+            if (helper.alive != true && !helper.usbDebugging) break
         }
-        stopping = false
+        helper.stopping = false
     }
     val lifecycle = LocalLifecycleOwner.current.lifecycle
-    LaunchedEffect(tick.intValue, lifecycle) {
+    LaunchedEffect(tick, mode, lifecycle) {
         lifecycle.repeatOnLifecycle(Lifecycle.State.RESUMED) {
-            while (true) {
-                helperAlive = withContext(Dispatchers.IO) { DaemonManager.isDaemonAlive() }
-                if (mode == Mode.OFF) usbDebugging = withContext(Dispatchers.IO) { AdbToggle.isEnabled(context) }
-                delay(5_000)
-            }
+            while (true) { look(); delay(5_000) }
         }
     }
+    return helper
+}
 
-    val scroll = rememberScrollState()
-    val appBar = TopAppBarDefaults.pinnedScrollBehavior()
+// MARK: - Home
 
+@Composable
+private fun Home(
+    tick: Int, mode: Mode, helper: HelperState, actions: Actions, accessItems: List<Access>,
+    onGrant: (Access) -> Unit, onNotifications: () -> Unit, onSettings: () -> Unit,
+) {
+    val context = LocalContext.current
+    var adding by remember { mutableStateOf(false) }
+    var cable by remember { mutableStateOf<CableHelp?>(null) }
+    val bar = TopAppBarDefaults.pinnedScrollBehavior()
     Scaffold(
-        modifier = Modifier.nestedScroll(appBar.nestedScrollConnection),
+        modifier = Modifier.nestedScroll(bar.nestedScrollConnection),
         topBar = {
             CenterAlignedTopAppBar(
-                title = {
-                    // The wordmark from the README banner, cut out of it
-                    // (res/drawable-nodpi/bridge_wordmark.png, white on
-                    // transparent) and tinted here, so it follows Material You
-                    // and dark mode. An image rather than a second font: it's
-                    // a few KB, and it's those exact letters.
-                    Image(
-                        painterResource(R.drawable.bridge_wordmark),
-                        contentDescription = "Bridge",
-                        colorFilter = ColorFilter.tint(MaterialTheme.colorScheme.onSurface),
-                        modifier = Modifier
-                            .padding(vertical = 14.dp)
-                            .height(18.dp)
-                            .aspectRatio(1067f / 118f),
-                    )
-                },
-                scrollBehavior = appBar,
+                title = { Wordmark() },
+                actions = { IconButton(onClick = onSettings) { Icon(Icons.Rounded.Settings, "Settings") } },
+                scrollBehavior = bar,
                 colors = TopAppBarDefaults.centerAlignedTopAppBarColors(
                     containerColor = Color.Transparent,
                     scrolledContainerColor = MaterialTheme.colorScheme.surfaceContainer,
@@ -241,250 +271,76 @@ fun BridgeScreen(
         Column(
             Modifier
                 .padding(insets)
-                .verticalScroll(scroll)
-                .padding(horizontal = 16.dp),
+                .verticalScroll(rememberScrollState())
+                .padding(start = 16.dp, end = 16.dp, top = 8.dp, bottom = 24.dp),
             verticalArrangement = Arrangement.spacedBy(20.dp),
         ) {
-            Spacer(Modifier.height(0.dp))
-            HeroCard(
-                mode = mode,
-                status = TunnelState.status,
-                linked = TunnelState.linkedComputers,
-                helperAlive = helperAlive,
-                mirroring = TunnelState.mirroring,
-                sessionBy = TunnelState.sessionBy,
-                onModeChange = onModeChange,
-                onStopMirroring = onStopMirroring,
-            )
-
-            // Anything that stops Bridge working, and an update in progress,
-            // straight under the state: the two things worth acting on now.
-            // Off, but the helper or USB debugging is still up (Off stops
-            // Bridge's service, not those): offer to end them too.
-            AnimatedVisibility(
-                visible = mode == Mode.OFF && !TunnelState.mirroring && (stopping || helperAlive == true || usbDebugging),
-                enter = fadeIn() + expandVertically(),
-                exit = fadeOut() + shrinkVertically(),
-            ) {
-                StillRunningCard(stopping = stopping, onStop = { stopping = true; onStopEverything() })
-            }
-            ProblemsCard(tick.intValue)
-            UpdateCard(tick.intValue)
-
-            val setupDone = Prefs.setupDone(context)
-            if (mode != Mode.OFF && TunnelState.bluetoothOff) {
-                // Say it plainly: with Bluetooth off nothing reaches the
-                // computer and it can't wake the tunnel for mirroring.
-                Notice(
-                    icon = Icons.Rounded.BluetoothDisabled,
-                    title = "Bluetooth is off",
-                    body = "Notifications and clipboard can't reach your computer, and it can't wake the " +
-                        "phone for mirroring unless the mode is Anywhere.",
-                    action = "Turn on" to {
-                        runCatching {
-                            context.startActivity(
-                                android.content.Intent(android.bluetooth.BluetoothAdapter.ACTION_REQUEST_ENABLE)
-                                    .addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK)
-                            )
-                        }
-                    },
-                )
-            }
-            // Permissions first while any is missing, expanded; once they're
-            // all granted they fold into one row further down. Before setup the
-            // USB items count too; after it they're setup history, not to-dos
-            // (USB debugging is off whenever "keep ready" is).
-            val userGrantable = accessItems.filter { it.intent != null || it.runtimePermissions.isNotEmpty() }
-            val counted = if (setupDone) userGrantable.filter { it.intent?.action != android.provider.Settings.ACTION_APPLICATION_DEVELOPMENT_SETTINGS } else userGrantable
-            val missing = counted.count { !it.granted }
-            if (missing > 0 || !setupDone) {
-                Section("Permissions · ${counted.size - missing} of ${counted.size} allowed") {
-                    accessItems.forEach { access ->
-                        item { AccessRow(item = access, onGrant = { onGrantAccess(access) }) }
-                    }
-                }
-            }
-            if (!setupDone) {
-                Section("Next") {
-                    item {
-                        StepRow(
-                            number = 2, done = ticket != null,
-                            title = "Plug into your computer once",
-                            body = "Open Bridge on your Mac or PC and click Set up over USB. The phone asks to " +
-                                "\"Allow USB debugging?\" (tick Always allow, then Allow). A Mac also asks to pair " +
-                                "over Bluetooth (Pair); a PC doesn't.",
-                            onClick = null,
-                        )
-                    }
-                }
-            } else if (mode != Mode.OFF && keepReady && (helperAlive == false || startingHelper) && !Prefs.keyLost(context)) {
-                // Typical after a reboot: the setting says "ready", but the
-                // helper died with the phone and can't come back by itself
-                // without Wi-Fi. Say so, instead of leaving "Ready" on screen.
-                // Not when Bridge is Off: a stopped helper is what Off (and
-                // Stop everything) asked for, and nothing would restart it.
-                Notice(
-                    icon = Icons.Rounded.RestartAlt,
-                    title = "The helper isn't running",
-                    body = "Usually because the phone restarted. It comes back on its own on Wi-Fi, " +
-                        "or plug into your computer and use Set up over USB.",
-                    action = "Start it now" to { startingHelper = true; onGetReady() },
-                    busy = startingHelper,
-                    busyLabel = "Starting…",
-                )
-            }
-
-            ComputersSection(linked = TunnelState.linkedComputers, tick = tick.intValue)
-
-            Section("Banking and security") {
+            ModeCard(tick, mode, helper, actions)
+            val issues = remember(tick, accessItems) { Health.issues(context) }
+            val startHelper = { helper.starting = true; actions.getReady() }
+            AttentionList(attention(
+                context, mode, helper, issues, accessItems, onGrant,
+                onStart = startHelper,
+                onStopEverything = { helper.stopping = true; actions.stopEverything() },
+                onCableHelp = { cable = it },
+            ))
+            UpdateCard(tick)
+            QuickActions(helper, actions, startHelper)
+            Computers(tick, onAdd = { adding = true })
+            val apps = remember(tick) { Prefs.seenApps(context).size }
+            Section("On your computers") {
                 item {
-                    val pausedUntil = Prefs.pausedUntil(context)
-                    if (pausedUntil > System.currentTimeMillis()) {
-                        val until = java.text.DateFormat.getTimeInstance(java.text.DateFormat.SHORT).format(java.util.Date(pausedUntil))
-                        ActionRow(Icons.Rounded.PauseCircle, "Paused until $until",
-                                  "USB debugging is off. Tap to resume now.", onResumePause, trailing = Icons.Rounded.PlayArrow)
-                    } else {
-                        ActionRow(Icons.Rounded.PauseCircle, "Pause for 15 minutes", "USB debugging off while a banking app runs", onPause)
-                    }
+                    ActionRow(Icons.Rounded.Notifications, "Notifications",
+                              if (apps == 0) "Choose which ones" else if (apps == 1) "From 1 app" else "From $apps apps", onNotifications)
                 }
-                item {
-                    SwitchRow(
-                        icon = Icons.Rounded.Bolt,
-                        label = "Keep ready between sessions",
-                        detail = if (keepReady) "USB debugging stays on, so your computer can connect from anywhere, including cellular."
-                                 else "USB debugging turns off after each session. Starting again needs Wi-Fi.",
-                        checked = keepReady,
-                        onCheckedChange = { keepReady = it; onKeepReadyChange(it) },
-                    )
-                }
-                item { ShareCodesRow(tick.intValue) }
-                item { ActionRow(Icons.Rounded.PlayArrow, "Get ready now", "Start the helper so your computer can connect", onGetReady) }
-                item { ActionRow(Icons.Rounded.Lock, "Turn USB debugging off now", null, onLockDown) }
-                keyRows(tick.intValue)
+                item { ShareCodesRow(tick) }
+                item { AppsWhileLockedRow(tick) }
             }
-
-            NotificationsSection(tick = tick.intValue)
-
-            UpdatesSection(tick.intValue)
-
-            Section("Settings") {
-                item {
-                    SwitchRow(Icons.Rounded.RestartAlt, "Start after reboot", null, autostart) {
-                        autostart = it; onAutostartChange(it)
-                    }
-                }
-                item {
-                    ActionRow(
-                        Icons.Rounded.NotificationsOff, "Status notification",
-                        "Android keeps it visible while Bridge runs. Make it silent or minimise it here, or swipe it away.",
-                        onStatusNotificationSettings,
-                    )
-                }
-                item { ActionRow(Icons.Rounded.Key, "Create a new identity", "Invalidates the ticket; set up over USB again", onNewIdentity) }
-            }
-
-            if (missing == 0 && setupDone) {
-                var showPermissions by remember { mutableStateOf(false) }
-                Section("Permissions") {
-                    item {
-                        ActionRow(
-                            Icons.Rounded.CheckCircle, "All ${counted.size} allowed", null,
-                            trailing = if (showPermissions) Icons.Rounded.ExpandLess else Icons.Rounded.ExpandMore,
-                            onClick = { showPermissions = !showPermissions },
-                        )
-                    }
-                    if (showPermissions) accessItems.forEach { access ->
-                        item { AccessRow(item = access, onGrant = { onGrantAccess(access) }) }
-                    }
-                }
-            }
-
-            var showTicket by remember { mutableStateOf(false) }
-            Section("Pair a computer without a cable") {
-                item {
-                    Column {
-                        ActionRow(
-                            icon = Icons.Rounded.Key, label = "Ticket",
-                            detail = if (ticket == null) "None yet: turn on Anywhere to create one" else "Copy it to pair by pasting",
-                            trailing = if (showTicket) Icons.Rounded.ExpandLess else Icons.Rounded.ExpandMore,
-                            onClick = { showTicket = !showTicket },
-                        )
-                        AnimatedVisibility(showTicket) {
-                            Column(Modifier.padding(start = 20.dp, end = 20.dp, bottom = 16.dp),
-                                   verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                                Text(
-                                    ticket ?: "No ticket yet. Turn on Anywhere to create one.",
-                                    style = MaterialTheme.typography.bodySmall,
-                                    fontFamily = FontFamily.Monospace,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                )
-                                FilledTonalButton(onClick = onCopyTicket, enabled = ticket != null, modifier = Modifier.fillMaxWidth()) {
-                                    Icon(Icons.Rounded.ContentCopy, null, Modifier.size(18.dp))
-                                    Spacer(Modifier.width(6.dp))
-                                    Text("Copy")
-                                }
-                                Text(
-                                    "This is a key to your phone, not an address. Don't share it: paste it only into Bridge " +
-                                        "on your own computer. Set up over USB does this for you.",
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                )
-                            }
-                        }
-                    }
-                }
-            }
-
-            Section("Log") {
-                item {
-                    Column {
-                        Row(verticalAlignment = Alignment.CenterVertically) {
-                            Box(Modifier.weight(1f)) {
-                                ActionRow(
-                                    icon = null, label = "Activity log", detail = null,
-                                    trailing = if (showLog) Icons.Rounded.ExpandLess else Icons.Rounded.ExpandMore,
-                                    onClick = { showLog = !showLog },
-                                )
-                            }
-                            FilledTonalButton(onClick = onShareLog, modifier = Modifier.padding(end = 12.dp)) {
-                                Icon(Icons.Rounded.Share, null, Modifier.size(16.dp))
-                                Spacer(Modifier.width(6.dp))
-                                Text("Share")
-                            }
-                        }
-                        AnimatedVisibility(showLog) {
-                            Text(
-                                TunnelState.logText().takeLast(4000),
-                                style = MaterialTheme.typography.bodySmall,
-                                fontFamily = FontFamily.Monospace,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                modifier = Modifier.padding(start = 20.dp, end = 20.dp, bottom = 16.dp),
-                            )
-                        }
-                    }
-                }
-            }
-
-            AboutFooter(version = version, onOpen = onOpenLink)
-            Spacer(Modifier.height(12.dp))
         }
     }
+    if (adding) Sheet("Add a computer", onDismiss = { adding = false }) {
+        Section(color = MaterialTheme.colorScheme.surfaceContainerHighest) {
+            item {
+                ActionRow(Icons.Rounded.Cable, "With a cable", "Plug in, click Set Up on the computer",
+                          onClick = { adding = false; cable = CableHelp.ADD })
+            }
+            item {
+                val ready = (TunnelState.ticket ?: Prefs.ticket(context)) != null
+                ActionRow(Icons.Rounded.ContentCopy, "With a ticket",
+                          if (ready) "Copy, then paste it on the computer" else "Turn on Anywhere once to get one",
+                          onClick = { if (ready) { actions.copyTicket(); adding = false } }, trailing = Icons.Rounded.ContentCopy)
+            }
+        }
+    }
+    cable?.let { CableSheet(it) { cable = null } }
 }
 
-// MARK: - Hero
+/**
+ * The wordmark from the README banner, cut out of it (white on transparent)
+ * and tinted here, so it follows Material You and dark mode. An image rather
+ * than a second font: it's a few KB, and it's those exact letters.
+ */
+@Composable
+internal fun Wordmark() = Image(
+    painterResource(R.drawable.bridge_wordmark),
+    contentDescription = "Bridge",
+    colorFilter = ColorFilter.tint(MaterialTheme.colorScheme.onSurface),
+    modifier = Modifier.padding(vertical = 14.dp).height(18.dp).aspectRatio(1067f / 118f),
+)
+
+// MARK: - The mode card
+
+/** How one of the three things Bridge does is going, seen from here. */
+private enum class Working(val words: String) {
+    YES("working"), ONE_WAY("from the computer only"), WAITING("waiting for a computer"), NO("off")
+}
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
-private fun HeroCard(
-    mode: Mode,
-    status: String,
-    linked: List<String>,
-    helperAlive: Boolean?,
-    mirroring: Boolean,
-    sessionBy: String,
-    onModeChange: (Mode) -> Unit,
-    onStopMirroring: () -> Unit,
-) {
+private fun ModeCard(tick: Int, mode: Mode, helper: HelperState, actions: Actions) {
+    val context = LocalContext.current
+    @Suppress("UNUSED_VARIABLE") val t = tick
+    val mirroring = TunnelState.mirroring
     val scheme = MaterialTheme.colorScheme
     // Each mode has its own colour, so a glance at the card says which one it is.
     val container by animateColorAsState(
@@ -492,118 +348,70 @@ private fun HeroCard(
             Mode.OFF -> scheme.surfaceContainerHigh
             Mode.NEARBY -> scheme.secondaryContainer
             Mode.ANYWHERE -> scheme.primaryContainer
-        }, label = "hero",
+        }, label = "mode",
     )
     val onContainer = if (mirroring) scheme.onErrorContainer else when (mode) {
         Mode.OFF -> scheme.onSurface
         Mode.NEARBY -> scheme.onSecondaryContainer
         Mode.ANYWHERE -> scheme.onPrimaryContainer
     }
-    Surface(
-        shape = RoundedCornerShape(28.dp),
-        color = container,
-        contentColor = onContainer,
-        modifier = Modifier.fillMaxWidth(),
-    ) {
-        Column(Modifier.padding(24.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-            // The mode's icon (the same one as its button below) beside its name.
+
+    val linked = TunnelState.linkedComputers.isNotEmpty()
+    val inTouch = linked || (TunnelState.tunnelOn && TunnelState.openStreams.get() > 0)
+    val broken = Prefs.keyLost(context) || !Prefs.setupDone(context)
+    val notifications = when {
+        mode == Mode.OFF || !NotificationRelay.hasAccess(context) -> Working.NO
+        inTouch || mirroring -> Working.YES
+        else -> Working.WAITING
+    }
+    val clipboard = when {
+        mode == Mode.OFF -> Working.NO
+        mirroring -> Working.YES
+        !inTouch -> Working.WAITING
+        // Android lets only the helper read the clipboard in the background.
+        helper.alive == false -> Working.ONE_WAY
+        else -> Working.YES
+    }
+    val mirror = when {
+        mirroring -> Working.YES
+        mode == Mode.OFF || broken -> Working.NO
+        linked || (TunnelState.tunnelOn && TunnelState.ready) -> Working.YES
+        else -> Working.WAITING
+    }
+
+    Surface(shape = RoundedCornerShape(28.dp), color = container, contentColor = onContainer, modifier = Modifier.fillMaxWidth()) {
+        val costs = mode == Mode.ANYWHERE && !mirroring
+        // The note under the buttons sits in the middle of the space below them.
+        Column(Modifier.padding(start = 24.dp, top = 24.dp, end = 24.dp, bottom = if (costs) 16.dp else 24.dp), verticalArrangement = Arrangement.spacedBy(18.dp)) {
             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                Icon(
-                    if (mirroring) Icons.Rounded.CastConnected else modeIcon(mode),
-                    contentDescription = null,
-                    modifier = Modifier.size(36.dp),
-                )
-                Text(
-                    if (mirroring) "Mirroring" else when (mode) {
-                        Mode.OFF -> "Off"
-                        Mode.NEARBY -> "Nearby"
-                        Mode.ANYWHERE -> "Anywhere"
-                    },
-                    style = MaterialTheme.typography.displaySmall,
-                )
+                Icon(if (mirroring) Icons.Rounded.CastConnected else modeIcon(mode), null, Modifier.size(34.dp))
+                Text(if (mirroring) "Mirroring" else modeName(mode), style = MaterialTheme.typography.displaySmall)
             }
-            Text(
-                if (mirroring) "Your screen is shown on ${sessionBy.ifEmpty { "your computer" }}."
-                else when (mode) {
-                    Mode.OFF -> "Bridge is switched off. Your computers cannot reach this phone."
-                    Mode.NEARBY -> "Bridge can sync notifications and clipboard over Bluetooth. No internet used."
-                    Mode.ANYWHERE -> "Bridge can sync notifications, clipboard, files and mirror screen over the internet from anywhere. Uses a little data."
-                },
-                style = MaterialTheme.typography.bodyLarge,
-            )
-            // The tunnel's own state ("Ready. Waiting for your Mac."), smaller.
-            if (mode == Mode.ANYWHERE && !mirroring) Text(
-                status,
-                style = MaterialTheme.typography.bodyMedium,
-                color = onContainer.copy(alpha = 0.75f),
-            )
-            if (mirroring) {
-                Spacer(Modifier.height(4.dp))
-                Button(
-                    onClick = onStopMirroring,
-                    colors = ButtonDefaults.buttonColors(containerColor = scheme.error, contentColor = scheme.onError),
-                ) {
-                    Icon(Icons.Rounded.Stop, null, Modifier.size(18.dp))
-                    Spacer(Modifier.width(6.dp))
-                    Text("Stop mirroring")
-                }
+            FlowRow(
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalArrangement = Arrangement.spacedBy(6.dp),
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Tick("Notifications", notifications, container)
+                Tick("Clipboard", clipboard, container)
+                Tick("Mirroring", mirror, container)
             }
-            if (mode != Mode.OFF) {
-                Spacer(Modifier.height(4.dp))
-                FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    // One chip per linked computer, so a Mac and a PC both show.
-                    if (linked.isEmpty()) StatusChip(
-                        icon = Icons.Rounded.Laptop,
-                        text = "No computer nearby",
-                        on = false,
-                    ) else linked.forEach { name ->
-                        // The Bluetooth link often drops while mirroring (the video
-                        // and Bluetooth share the phone's radio); the chip says
-                        // mirroring regardless, so that doesn't look like a failure.
-                        val isMirroring = mirroring && sessionBy == name
-                        StatusChip(icon = if (isMirroring) Icons.Rounded.CastConnected else Icons.Rounded.Laptop,
-                                   text = if (isMirroring) "$name · mirroring" else name, on = true)
-                    }
-                    if (mirroring && sessionBy.isNotEmpty() && sessionBy !in linked) {
-                        StatusChip(icon = Icons.Rounded.CastConnected, text = "$sessionBy · mirroring", on = true)
-                    }
-                    if (mode == Mode.ANYWHERE) StatusChip(
-                        icon = Icons.Rounded.Bolt,
-                        text = when (helperAlive) { true -> "Helper running"; false -> "Helper off"; null -> "Checking…" },
-                        on = helperAlive == true,
-                    )
-                }
-            }
-            Spacer(Modifier.height(12.dp))
-            // Shared by all three labels: shrinks a step whenever one doesn't fit.
-            val fullLabelSize = MaterialTheme.typography.labelLarge.fontSize
-            var labelSize by remember { mutableStateOf(fullLabelSize) }
-            SingleChoiceSegmentedButtonRow(Modifier.fillMaxWidth()) {
-                val modes = listOf(
-                    Triple(Mode.OFF, "Off", modeIcon(Mode.OFF)),
-                    Triple(Mode.NEARBY, "Nearby", modeIcon(Mode.NEARBY)),
-                    Triple(Mode.ANYWHERE, "Anywhere", modeIcon(Mode.ANYWHERE)),
-                )
-                modes.forEachIndexed { i, (m, label, icon) ->
-                    SegmentedButton(
-                        selected = mode == m,
-                        onClick = { if (mode != m) onModeChange(m) },
-                        shape = SegmentedButtonDefaults.itemShape(i, modes.size),
-                        // The default icon slot swaps in a checkmark and sits it
-                        // on its own baseline, which never lines up with the
-                        // label; one centred row with the mode's own icon does.
-                        icon = {},
-                        colors = SegmentedButtonDefaults.colors(
-                            activeContainerColor = scheme.surface,
-                            activeContentColor = scheme.onSurface,
-                            inactiveContainerColor = Color.Transparent,
-                            inactiveContentColor = onContainer,
-                        ),
+            if (mirroring) Button(
+                onClick = actions.stopMirroring,
+                shapes = ButtonDefaults.shapes(),
+                colors = ButtonDefaults.buttonColors(containerColor = scheme.error, contentColor = scheme.onError),
+                modifier = Modifier.fillMaxWidth().height(48.dp),
+            ) { Text("Stop mirroring") }
+            Column(verticalArrangement = Arrangement.spacedBy(16.dp)) {
+                ModeButtons(mode, onContainer, actions.setMode)
+                if (costs) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp, Alignment.CenterHorizontally),
+                        modifier = Modifier.fillMaxWidth(),
                     ) {
-                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                            Icon(icon, null, Modifier.size(16.dp))
-                            FittedText(label, labelSize) { if (labelSize.value > 10f) labelSize *= 0.92f }
-                        }
+                        Icon(Icons.Outlined.Info, null, Modifier.size(16.dp))
+                        Text("Anywhere uses data and more battery", style = MaterialTheme.typography.bodyMedium.copy(letterSpacing = 0.sp))
                     }
                 }
             }
@@ -611,346 +419,182 @@ private fun HeroCard(
     }
 }
 
+/** A tick and a word: ticked, a yellow arrow (one way), an empty ring (waiting) or a dash (off). */
+@Composable
+private fun Tick(name: String, state: Working, container: Color) {
+    val plain = LocalContentColor.current
+    val color = when (state) {
+        Working.YES -> plain
+        // Yellow only reads on a dark card; amber does the same job on a light one.
+        Working.ONE_WAY -> if (container.luminance() < 0.4f) Color(0xFFFFD84D) else Color(0xFF7A5200)
+        else -> plain.copy(alpha = 0.6f)
+    }
+    val icon = when (state) {
+        Working.YES -> Icons.Rounded.CheckCircle
+        Working.ONE_WAY -> Icons.AutoMirrored.Rounded.ArrowForward
+        Working.WAITING -> Icons.Rounded.RadioButtonUnchecked
+        Working.NO -> Icons.Rounded.RemoveCircle
+    }
+    Row(
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(5.dp),
+        modifier = Modifier.clearAndSetSemantics { contentDescription = "$name, ${state.words}" },
+    ) {
+        Icon(icon, null, Modifier.size(18.dp), tint = color)
+        Text(name, style = MaterialTheme.typography.bodyMedium, color = color, maxLines = 1)
+    }
+}
+
+/** Off, Nearby, Anywhere: joined buttons, the chosen one rounder than the rest. */
+@Composable
+private fun ModeButtons(mode: Mode, onContainer: Color, onChange: (Mode) -> Unit) {
+    // Shared by all three labels: shrinks a step whenever one doesn't fit.
+    val fullSize = MaterialTheme.typography.labelLarge.fontSize
+    var size by remember(fullSize) { mutableStateOf(fullSize) }
+    Row(horizontalArrangement = Arrangement.spacedBy(2.dp)) {
+        Mode.entries.forEachIndexed { i, m ->
+            val selected = m == mode
+            val outer = 22.dp
+            val first by animateDpAsState(if (selected || i == 0) outer else 6.dp, label = "start")
+            val last by animateDpAsState(if (selected || i == 2) outer else 6.dp, label = "end")
+            Surface(
+                shape = RoundedCornerShape(topStart = first, bottomStart = first, topEnd = last, bottomEnd = last),
+                color = if (selected) MaterialTheme.colorScheme.surface else onContainer.copy(alpha = 0.12f),
+                contentColor = if (selected) MaterialTheme.colorScheme.onSurface else onContainer,
+                modifier = Modifier.weight(if (m == Mode.OFF) 0.7f else 1f),
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp, Alignment.CenterHorizontally),
+                    modifier = Modifier
+                        .selectable(selected, role = Role.RadioButton) { if (!selected) onChange(m) }
+                        .height(44.dp)
+                        .padding(horizontal = 8.dp),
+                ) {
+                    Icon(modeIcon(m), null, Modifier.size(16.dp))
+                    FittedText(modeName(m), size) { if (size.value > 10f) size *= 0.92f }
+                }
+            }
+        }
+    }
+}
+
 /**
- * One line of text at [size]; [onOverflow] is told when it doesn't fit. The
- * mode buttons need it: in Google Sans Flex, which is wider than Roboto, the
- * icon plus "Anywhere" overflowed a third of a narrow card and lost its last
- * letter. The buttons share one size, so all three shrink together and the
- * row stays even.
+ * One line of text at [size]; [onOverflow] is told when it doesn't fit. In
+ * Google Sans Flex, wider than Roboto, the icon plus "Anywhere" overflowed a
+ * narrow card and lost its last letter. The buttons share one size, so all
+ * three shrink together and the row stays even.
  */
 @Composable
 private fun FittedText(text: String, size: TextUnit, onOverflow: () -> Unit) {
     Text(
         text,
-        style = LocalTextStyle.current.copy(fontSize = size),
+        style = MaterialTheme.typography.labelLarge.copy(fontSize = size),
         maxLines = 1,
         softWrap = false,
         onTextLayout = { if (it.hasVisualOverflow) onOverflow() },
     )
 }
 
-/** One icon per mode, shared by the card's title and its button. */
+private fun modeName(mode: Mode) = when (mode) {
+    Mode.OFF -> "Off"
+    Mode.NEARBY -> "Nearby"
+    Mode.ANYWHERE -> "Anywhere"
+}
+
 private fun modeIcon(mode: Mode): ImageVector = when (mode) {
     Mode.OFF -> Icons.Rounded.BluetoothDisabled
     Mode.NEARBY -> Icons.Rounded.Bluetooth
     Mode.ANYWHERE -> Icons.Rounded.Public
 }
 
+// MARK: - Quick actions
+
+/** Get ready, Pause (for a banking app) and Turn off (USB debugging). */
 @Composable
-private fun StatusChip(icon: ImageVector, text: String, on: Boolean) {
-    Surface(
-        shape = RoundedCornerShape(50),
-        color = MaterialTheme.colorScheme.surface.copy(alpha = if (on) 0.9f else 0.45f),
-        contentColor = MaterialTheme.colorScheme.onSurface,
-    ) {
-        Row(
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(6.dp),
-            modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
-        ) {
-            Icon(icon, null, Modifier.size(14.dp))
-            Text(text, style = MaterialTheme.typography.labelMedium)
-        }
-    }
-}
-
-// MARK: - First run
-
-@Composable
-private fun StepRow(number: Int, done: Boolean, title: String, body: String, onClick: (() -> Unit)?) {
-    Row(
-        verticalAlignment = Alignment.CenterVertically,
-        modifier = Modifier
-            .fillMaxWidth()
-            .then(if (onClick != null) Modifier.clickable(onClick = onClick) else Modifier)
-            .padding(horizontal = 20.dp, vertical = 14.dp),
-    ) {
-        Icon(
-            if (done) Icons.Rounded.CheckCircle else Icons.Rounded.RadioButtonUnchecked,
-            contentDescription = null,
-            tint = if (done) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
-            modifier = Modifier.size(22.dp),
-        )
-        Spacer(Modifier.width(16.dp))
-        Column(Modifier.weight(1f)) {
-            Text("$number · $title", style = MaterialTheme.typography.bodyLarge)
-            Text(body, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-        }
-        if (onClick != null) Icon(Icons.Rounded.ChevronRight, null, tint = MaterialTheme.colorScheme.onSurfaceVariant)
-    }
-}
-
-@Composable
-private fun Notice(
-    icon: ImageVector,
-    title: String,
-    body: String,
-    action: Pair<String, () -> Unit>,
-    busy: Boolean = false,
-    busyLabel: String = "",
-) = AttentionCard(icon, title, body, action.first, action.second, busy, busyLabel)
-
-// MARK: - Notifications
-
-/**
- * The per-app list can get long, so it lives behind one row that shows how
- * many apps there are and opens on tap.
- */
-@Composable
-private fun NotificationsSection(tick: Int) {
+private fun QuickActions(helper: HelperState, actions: Actions, onStart: () -> Unit) {
     val context = LocalContext.current
-    var skipSilent by remember { mutableStateOf(Prefs.skipSilent(context)) }
-    var skipOpen by remember { mutableStateOf(Prefs.skipOpenOnMac(context)) }
-    var showApps by remember { mutableStateOf(false) }
-    val apps = remember(tick) { Prefs.seenApps(context).toList().sortedBy { it.second.lowercase() } }
-    val openOnMac = NotificationFilter.openOnMac
-
-    Section("Notifications on your computers") {
-        item {
-            SwitchRow(Icons.Rounded.VolumeOff, "Skip silent notifications",
-                      "Ones Android showed without a sound or a peek", skipSilent) {
-                skipSilent = it; Prefs.setSkipSilent(context, it)
-            }
+    val pausedUntil = Prefs.pausedUntil(context)
+    val paused = pausedUntil > System.currentTimeMillis()
+    Row(horizontalArrangement = Arrangement.spacedBy(2.dp)) {
+        QuickTile(0, if (helper.alive == true) "Ready" else "Get ready",
+                  if (helper.alive == true) Icons.Rounded.CheckCircle else Icons.Rounded.PlayArrow,
+                  "Starts the helper so a computer can connect", busy = helper.starting) {
+            if (helper.alive != true) onStart()
         }
-        item {
-            SwitchRow(Icons.Rounded.Laptop, "Skip apps open on your computer",
-                      "WhatsApp on the computer already shows its own", skipOpen) {
-                skipOpen = it; Prefs.setSkipOpenOnMac(context, it)
-            }
+        if (paused) {
+            val until = java.text.DateFormat.getTimeInstance(java.text.DateFormat.SHORT).format(java.util.Date(pausedUntil))
+            QuickTile(1, "Paused to $until", Icons.Rounded.PlayArrow, "Resumes now", onClick = actions.resume)
+        } else {
+            QuickTile(1, "Pause", Icons.Rounded.PauseCircle, "USB debugging off for 15 minutes, for banking apps", onClick = actions.pause)
         }
-        item {
-            Column {
-                ActionRow(
-                    icon = Icons.Rounded.Apps,
-                    label = if (apps.isEmpty()) "Apps" else "Apps · ${apps.size}",
-                    detail = if (apps.isEmpty()) "Apps appear here once they've sent a notification"
-                             else "Switch off any you don't want on your computers",
-                    trailing = if (showApps) Icons.Rounded.ExpandLess else Icons.Rounded.ExpandMore,
-                    onClick = { showApps = !showApps },
-                )
-                AnimatedVisibility(showApps) {
-                    Column(Modifier.padding(bottom = 6.dp)) {
-                        apps.forEach { (pkg, label) ->
-                            var on by remember(pkg) { mutableStateOf(Prefs.appMirrored(context, pkg)) }
-                            Row(
-                                verticalAlignment = Alignment.CenterVertically,
-                                modifier = Modifier.fillMaxWidth().padding(start = 56.dp, end = 20.dp, top = 2.dp, bottom = 2.dp),
-                            ) {
-                                Column(Modifier.weight(1f)) {
-                                    Text(label, style = MaterialTheme.typography.bodyMedium)
-                                    if (pkg in openOnMac) Text(
-                                        "Open on your computer",
-                                        style = MaterialTheme.typography.labelSmall,
-                                        color = MaterialTheme.colorScheme.primary,
-                                    )
-                                }
-                                Switch(checked = on, onCheckedChange = { on = it; Prefs.setAppMirrored(context, pkg, it) })
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-}
-
-// MARK: - Rows
-
-/** One permission: what it's for, whether it's granted, and a way to grant it. */
-@Composable
-private fun AccessRow(item: Access, onGrant: () -> Unit) {
-    val clickable = item.intent != null || item.runtimePermissions.isNotEmpty()
-    Row(
-        verticalAlignment = Alignment.CenterVertically,
-        modifier = Modifier
-            .fillMaxWidth()
-            .then(if (clickable) Modifier.clickable(onClick = onGrant) else Modifier)
-            .padding(horizontal = 20.dp, vertical = 14.dp),
-    ) {
-        Icon(
-            if (item.granted) Icons.Rounded.CheckCircle else Icons.Rounded.RadioButtonUnchecked,
-            contentDescription = null,
-            tint = if (item.granted) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
-            modifier = Modifier.size(22.dp),
-        )
-        Spacer(Modifier.width(16.dp))
-        Column(Modifier.weight(1f)) {
-            Text(item.name, style = MaterialTheme.typography.bodyLarge)
-            Text(item.why, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-        }
-        if (!item.granted && !clickable) {
-            Icon(Icons.Rounded.Cable, null, tint = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.size(18.dp))
-        } else if (!item.granted) {
-            // Same as tapping the row: straight to the screen that grants it.
-            Spacer(Modifier.width(8.dp))
-            FilledTonalButton(onClick = onGrant, contentPadding = PaddingValues(horizontal = 14.dp)) { Text("Allow") }
-        } else if (clickable) {
-            Icon(Icons.Rounded.ChevronRight, null, tint = MaterialTheme.colorScheme.onSurfaceVariant)
+        QuickTile(2, "Turn off", Icons.Rounded.Lock, "Turns USB debugging off", busy = helper.stopping,
+                  enabled = helper.usbDebugging || helper.alive == true || helper.stopping) {
+            helper.stopping = true
+            actions.turnDebuggingOff()
         }
     }
 }
 
 @Composable
-internal fun SwitchRow(
-    icon: ImageVector?,
-    label: String,
-    detail: String?,
-    checked: Boolean,
-    onCheckedChange: (Boolean) -> Unit,
+private fun RowScope.QuickTile(
+    i: Int, label: String, icon: ImageVector, hint: String,
+    busy: Boolean = false, enabled: Boolean = true, onClick: () -> Unit,
 ) {
-    Row(
-        verticalAlignment = Alignment.CenterVertically,
-        modifier = Modifier
-            .fillMaxWidth()
-            .clickable { onCheckedChange(!checked) }
-            .padding(start = 20.dp, end = 16.dp, top = 10.dp, bottom = 10.dp),
-    ) {
-        if (icon != null) {
-            Icon(icon, null, tint = MaterialTheme.colorScheme.primary, modifier = Modifier.size(22.dp))
-            Spacer(Modifier.width(16.dp))
-        }
-        Column(Modifier.weight(1f)) {
-            Text(label, style = MaterialTheme.typography.bodyLarge)
-            if (detail != null) Text(detail, style = MaterialTheme.typography.bodySmall,
-                                     color = MaterialTheme.colorScheme.onSurfaceVariant)
-        }
-        Spacer(Modifier.width(12.dp))
-        Switch(checked = checked, onCheckedChange = onCheckedChange)
-    }
-}
-
-@Composable
-internal fun ActionRow(
-    icon: ImageVector?,
-    label: String,
-    detail: String?,
-    onClick: () -> Unit,
-    trailing: ImageVector = Icons.Rounded.ChevronRight,
-) {
-    Row(
-        verticalAlignment = Alignment.CenterVertically,
-        modifier = Modifier
-            .fillMaxWidth()
-            .clickable(onClick = onClick)
-            .padding(horizontal = 20.dp, vertical = 14.dp),
-    ) {
-        if (icon != null) {
-            Icon(icon, null, tint = MaterialTheme.colorScheme.primary, modifier = Modifier.size(22.dp))
-            Spacer(Modifier.width(16.dp))
-        }
-        Column(Modifier.weight(1f)) {
-            Text(label, style = MaterialTheme.typography.bodyLarge)
-            if (detail != null) Text(detail, style = MaterialTheme.typography.bodySmall,
-                                     color = MaterialTheme.colorScheme.onSurfaceVariant)
-        }
-        Icon(trailing, null, tint = MaterialTheme.colorScheme.onSurfaceVariant)
-    }
-}
-
-// MARK: - Sections
-
-/** Collects a section's rows so [Section] can shape each one by its position. */
-class SectionScope {
-    val items = mutableListOf<@Composable () -> Unit>()
-    fun item(content: @Composable () -> Unit) { items.add(content) }
-}
-
-/**
- * A titled group in the Wavelet style: the title sits above the group in the
- * accent colour, and every row is its own tile. The outer corners of the
- * group are large; the corners between rows are small, so the 2 dp gap reads
- * as a seam rather than as separate cards.
- */
-@Composable
-internal fun Section(title: String, content: SectionScope.() -> Unit) {
-    val rows = SectionScope().apply(content).items
-    Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
-        Text(
-            title,
-            style = MaterialTheme.typography.titleMedium,
-            color = MaterialTheme.colorScheme.primary,
-            modifier = Modifier.padding(start = 12.dp, bottom = 6.dp),
-        )
-        rows.forEachIndexed { i, row ->
-            val big = 24.dp
-            val small = 6.dp
-            val shape = RoundedCornerShape(
-                topStart = if (i == 0) big else small,
-                topEnd = if (i == 0) big else small,
-                bottomStart = if (i == rows.lastIndex) big else small,
-                bottomEnd = if (i == rows.lastIndex) big else small,
-            )
-            Surface(
-                shape = shape,
-                color = MaterialTheme.colorScheme.surfaceContainer,
-                modifier = Modifier.fillMaxWidth(),
-            ) { row() }
+    val scheme = MaterialTheme.colorScheme
+    Surface(shape = tileShape(i, 3, sideways = true), color = scheme.surfaceContainerHigh, modifier = Modifier.weight(1f)) {
+        Column(
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.spacedBy(6.dp, Alignment.CenterVertically),
+            modifier = Modifier
+                .clickable(enabled = enabled && !busy, onClickLabel = hint, role = Role.Button, onClick = onClick)
+                .heightIn(min = 76.dp)
+                .padding(horizontal = 6.dp, vertical = 12.dp),
+        ) {
+            val dim = if (enabled) 1f else 0.4f
+            if (busy) LoadingIndicator(Modifier.size(24.dp))
+            else Icon(icon, null, Modifier.size(24.dp), tint = scheme.primary.copy(alpha = dim))
+            Text(label, style = MaterialTheme.typography.bodyMedium, textAlign = TextAlign.Center, maxLines = 2,
+                 color = scheme.onSurface.copy(alpha = dim))
         }
     }
 }
-
-// MARK: - Footer
-
-@Composable
-private fun AboutFooter(version: String, onOpen: (String) -> Unit) {
-    Column(
-        horizontalAlignment = Alignment.CenterHorizontally,
-        verticalArrangement = Arrangement.spacedBy(2.dp),
-        modifier = Modifier.fillMaxWidth().padding(vertical = 12.dp),
-    ) {
-        Text("Bridge $version", style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.onSurfaceVariant)
-        Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
-            Text("Made by", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-            Text("Bonevane", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.primary,
-                 modifier = Modifier.clickable { onOpen("https://github.com/Bonevane") })
-            Text("·", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-            Text("bonevane.dev", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.primary,
-                 modifier = Modifier.clickable { onOpen("https://bonevane.dev") })
-        }
-    }
-}
-
 
 // MARK: - Computers
 
 /**
- * Every computer that has linked, by the name it gives itself, and when it
- * was last seen. No Forget: pairing lives on the computer, so forgetting
- * happens there.
+ * Every computer that has linked, by the name it gives itself, and when it was
+ * last seen. No Forget: pairing lives on the computer, so forgetting happens there.
  */
 @Composable
-private fun ComputersSection(linked: List<String>, tick: Int) {
+private fun Computers(tick: Int, onAdd: () -> Unit) {
     val context = LocalContext.current
-    val computers = remember(tick) { Prefs.computers(context) }
-    if (computers.isEmpty()) return
+    val linked = TunnelState.linkedComputers
+    val mirroringTo = if (TunnelState.mirroring) TunnelState.sessionBy else ""
+    val known = remember(tick) { Prefs.computers(context) }
     Section("Computers") {
-        computers.forEach { c ->
+        // Far away and mirroring, from a computer that has never linked nearby.
+        if (mirroringTo.isNotEmpty() && known.none { it.name == mirroringTo }) item {
+            ComputerRow(mirroringTo, "", "Mirroring now", here = true)
+        }
+        known.forEach { c ->
             item {
-                val now = c.name in linked
-                val ago = android.text.format.DateUtils.getRelativeTimeSpanString(
-                    c.lastSeen, System.currentTimeMillis(), android.text.format.DateUtils.MINUTE_IN_MILLIS)
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    modifier = Modifier.fillMaxWidth().padding(horizontal = 20.dp, vertical = 14.dp),
-                ) {
-                    Icon(
-                        if (c.platform == "mac") Icons.Rounded.Laptop else Icons.Rounded.DesktopWindows,
-                        contentDescription = null,
-                        tint = if (now) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
-                        modifier = Modifier.size(22.dp),
-                    )
-                    Spacer(Modifier.width(16.dp))
-                    Column(Modifier.weight(1f)) {
-                        Text(c.name, style = MaterialTheme.typography.bodyLarge)
-                        Text(
-                            (if (now) "Linked now" else "Last seen $ago") + " · " +
-                                (when (c.platform) { "windows" -> "Windows"; "linux" -> "Linux"; else -> "Mac" }),
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        )
-                    }
-                }
+                val here = c.name in linked || c.name == mirroringTo
+                ComputerRow(c.name, c.platform,
+                            if (c.name == mirroringTo) "Mirroring now" else if (here) "Linked now" else "Last seen ${relative(c.lastSeen)}", here)
             }
         }
+        item {
+            BaseRow(Icons.Rounded.Add, "Add a computer", null, onClick = onAdd)
+        }
     }
+}
+
+@Composable
+internal fun ComputerRow(name: String, platform: String, detail: String, here: Boolean) = BaseRow(
+    icon = if (platform == "mac" || platform.isEmpty()) Icons.Rounded.Laptop else Icons.Rounded.DesktopWindows,
+    label = name, detail = detail,
+    iconTint = if (here) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
+) {
+    if (here) Icon(Icons.Rounded.CheckCircle, null, Modifier.size(22.dp), tint = MaterialTheme.colorScheme.primary)
 }

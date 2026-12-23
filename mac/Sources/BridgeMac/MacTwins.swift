@@ -20,7 +20,6 @@ final class MacTwins {
         "com.microsoft.teams2":             "com.microsoft.teams",
         "us.zoom.xos":                      "us.zoom.videomeetings",
         "com.google.Chrome":                "com.android.chrome",
-        "com.apple.mail":                   "com.google.android.gm",
         "com.spotify.client":               "com.spotify.music",
         "com.viber.osx":                    "com.viber.voip",
         "com.skype.skype":                  "com.skype.raider",

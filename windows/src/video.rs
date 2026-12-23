@@ -1,10 +1,14 @@
-//! Turns scrcpy's raw H.264 packets into RGBA frames.
+//! Turns scrcpy's raw H.264 or H.265 packets into RGBA frames.
 //!
 //! Media Foundation's H.264 decoder (a synchronous MFT) accepts the Annex B
 //! byte stream scrcpy sends (start codes, SPS/PPS inline in the "config"
 //! packet), so no re-framing is needed, unlike the Mac's AVCC conversion.
 //! It hands back NV12; the frame is converted to RGBA on the CPU for the
 //! window. Low-latency mode is set so it never buffers frames for reordering.
+//!
+//! H.265 looks better at the same data rate, but Windows doesn't always have it:
+//! it's Microsoft's "HEVC Video Extensions", which some PCs come with and others
+//! get from the Store. Bridge uses it where it's there (see `can_h265`).
 
 use anyhow::{anyhow, bail, Result};
 use std::mem::ManuallyDrop;
@@ -14,7 +18,7 @@ use windows::Win32::Media::MediaFoundation::*;
 /// The Microsoft H.264 decoder MFT (CLSID_CMSH264DecoderMFT), not exported by
 /// name in the bindings: {62CE7E72-4C71-4d20-B15D-452831A87D9D}.
 const H264_DECODER: GUID = GUID::from_u128(0x62ce7e72_4c71_4d20_b15d_452831a87d9d);
-use windows::Win32::System::Com::{CoCreateInstance, CoInitializeEx, CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED};
+use windows::Win32::System::Com::{CoCreateInstance, CoInitializeEx, CoTaskMemFree, CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED};
 
 /// One decoded frame, RGBA, tightly packed.
 pub struct Frame {
@@ -32,12 +36,38 @@ pub struct Decoder {
     waiting_for_keyframe: bool,
 }
 
+/// Windows' H.265 decoder, if this PC has one.
+unsafe fn h265_decoder() -> Result<IMFTransform> {
+    let wanted = MFT_REGISTER_TYPE_INFO { guidMajorType: MFMediaType_Video, guidSubtype: MFVideoFormat_HEVC };
+    let (mut list, mut count) = (std::ptr::null_mut(), 0u32);
+    MFTEnumEx(MFT_CATEGORY_VIDEO_DECODER, MFT_ENUM_FLAG_SYNCMFT | MFT_ENUM_FLAG_SORTANDFILTER, Some(&wanted), None, &mut list, &mut count)?;
+    if list.is_null() {
+        bail!("no H.265 decoder");
+    }
+    let mut found = None;
+    for i in 0..count as usize {
+        // Read, so that every one of them is released.
+        let one = std::ptr::read(list.add(i));
+        if found.is_none() {
+            found = one.and_then(|a| a.ActivateObject::<IMFTransform>().ok());
+        }
+    }
+    CoTaskMemFree(Some(list as *const _));
+    found.ok_or_else(|| anyhow!("no H.265 decoder"))
+}
+
+/// Whether this PC can play H.265. Looked up once.
+pub fn can_h265() -> bool {
+    static CAN: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *CAN.get_or_init(|| Decoder::new(true).is_ok())
+}
+
 impl Decoder {
-    pub fn new() -> Result<Decoder> {
+    pub fn new(h265: bool) -> Result<Decoder> {
         unsafe {
             let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
             MFStartup(MF_VERSION, MFSTARTUP_FULL)?;
-            let mft: IMFTransform = CoCreateInstance(&H264_DECODER, None, CLSCTX_INPROC_SERVER)?;
+            let mft: IMFTransform = if h265 { h265_decoder()? } else { CoCreateInstance(&H264_DECODER, None, CLSCTX_INPROC_SERVER)? };
 
             // Lowest latency: decode and hand over each frame as it comes.
             if let Ok(attrs) = mft.GetAttributes() {
@@ -46,7 +76,11 @@ impl Decoder {
 
             let input = MFCreateMediaType()?;
             input.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)?;
-            input.SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_H264)?;
+            input.SetGUID(&MF_MT_SUBTYPE, if h265 { &MFVideoFormat_HEVC } else { &MFVideoFormat_H264 })?;
+            if h265 {
+                // It wants a size up front; the stream's own replaces it (MF_E_TRANSFORM_STREAM_CHANGE).
+                input.SetUINT64(&MF_MT_FRAME_SIZE, (1088u64 << 32) | 1920)?;
+            }
             mft.SetInputType(0, &input, 0)?;
 
             let mut d = Decoder { mft, width: 0, height: 0, stride: 0, output_size: 0, waiting_for_keyframe: true };

@@ -6,7 +6,7 @@
 //! toasts; clipboard both ways; open-app twins.
 //! Milestone 2 (done): the tunnel (bundled dumbpipe), the control protocol
 //! over it, and mirroring with video, audio and input.
-//! Then: Set up over USB (usb.rs), notification icons fetched from the phone
+//! Then: Set Up Over USB (usb.rs), notification icons fetched from the phone
 //! over Bluetooth, and a Material 3 look (ui/theme.slint).
 //!
 //! Structure: Slint owns the window and the event loop; the Bluetooth link
@@ -33,6 +33,11 @@ mod log;
 mod maintenance;
 #[cfg_attr(target_os = "linux", path = "linux/notify.rs")]
 mod notify;
+mod glass;
+mod panel;
+mod phone_windows;
+mod picture;
+mod place;
 #[cfg_attr(target_os = "linux", path = "linux/power.rs")]
 mod power;
 mod protocol;
@@ -50,8 +55,8 @@ mod usb;
 mod video;
 
 use ble::Event;
+use panel::show;
 use protocol::Kind;
-use session::SessionEvent;
 use slint::{ComponentHandle, Timer, TimerMode};
 use std::cell::RefCell;
 use std::collections::BTreeSet;
@@ -62,6 +67,8 @@ use std::time::{Duration, Instant};
 slint::include_modules!();
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
+/// The bitrates Settings offers, in Mbps.
+const BITRATES: [i32; 6] = [1, 2, 4, 8, 12, 16];
 /// What this client calls itself to the phone (its "hello").
 const PLATFORM: &str = if cfg!(windows) { "windows" } else { "linux" };
 pub(crate) use instance::{reacquire_instance, release_instance};
@@ -74,9 +81,21 @@ pub(crate) fn open_on_desktop(target: impl AsRef<std::ffi::OsStr>) {
 
 /// Everything the UI thread owns.
 struct App {
-    window: MainWindow,
+    window: PanelWindow,
     settings_window: SettingsWindow,
-    files_window: FilesWindow,
+    setup_window: SetupWindow,
+    about_window: AboutWindow,
+    /// Its apps, files and codes; which one is showing is PhoneState.section.
+    phone_window: PhoneWindow,
+    /// Where the panel opens, and when it last closed by itself (panel.rs).
+    panel_anchor: Option<(i32, i32, i32, i32)>,
+    panel_opened: Option<Instant>,
+    panel_closed: Option<Instant>,
+    /// What was behind it when it opened (glass.rs).
+    backdrop: Option<glass::Backdrop>,
+    /// The phone's wallpaper, and when we last asked for it (picture.rs).
+    picture: picture::PhonePicture,
+    wallpaper_asked: Option<Instant>,
     /// The phone folder the files window shows, as the phone resolved it.
     files_path: String,
     files_entries: Vec<files::Entry>,
@@ -88,6 +107,16 @@ struct App {
     files_search_root: String,
     /// Codes from texts, email and Authenticator (codes.rs).
     codes: codes::Codes,
+    /// Which of files_entries (or files_results) are ticked.
+    files_picked: BTreeSet<usize>,
+    /// The rows on screen, and previews by path: None while the phone makes one.
+    files_rows: Rc<slint::VecModel<FileEntry>>,
+    files_previews: std::collections::HashMap<String, Option<slint::Image>>,
+    /// Asks the phone for previews (files::previews); dropping it ends that.
+    previews: Option<mpsc::Sender<String>>,
+    /// The phone's apps (package, name), and the ones picked while still connecting.
+    apps: Vec<(String, String)>,
+    waiting_apps: Vec<(String, String)>,
     /// One transfer at a time: dropping ten files queues them rather than
     /// opening ten streams at once.
     transfer_lock: std::sync::Arc<std::sync::Mutex<()>>,
@@ -102,14 +131,31 @@ struct App {
     phone_tunnel_on: bool,
     phone_paused: bool,
     tunnel: Option<tunnel::Tunnel>,
-    session: Option<std::sync::Arc<session::Session>>,
-    session_events: Option<mpsc::Receiver<SessionEvent>>,
-    mirror_window: Option<MirrorWindow>,
-    /// The video size the window's input callbacks scale coordinates against.
-    mirror_size: Option<Rc<RefCell<(u16, u16)>>>,
-    /// When the pointer last moved over the phone window: the control bar is
-    /// full strength for 3 s after, faint otherwise.
-    mirror_pointer: Rc<std::cell::Cell<Instant>>,
+    /// The open phone windows: its screen, and apps (phone_windows.rs).
+    views: Vec<phone_windows::View>,
+    /// When the first of those windows opened (check_mirror_limit).
+    mirroring_since: Option<std::time::SystemTime>,
+    limit_warned: bool,
+    last_view: u32,
+    last_stream: u32,
+    /// Lost the phone, trying to get it back; for how much longer.
+    reconnecting: bool,
+    reconnect_until: Option<Instant>,
+    /// Whether the phone's tunnel has reached a relay: 1 yes, 0 no, -1 it
+    /// doesn't say (before 0.4.0). Shared with the connecting threads.
+    phone_ready: std::sync::Arc<std::sync::atomic::AtomicI32>,
+    /// Pictures copied on the phone, while a phone window is open.
+    phone_pictures: Option<clipboard::PhonePictures>,
+    /// settings.sync_clipboard, for the windows' key handlers.
+    sync_clipboard: Rc<std::cell::Cell<bool>>,
+    /// A notification to open once the phone window is up.
+    open_when_mirroring: Option<u32>,
+    /// Collecting files shared on the phone: now, again after this, whether
+    /// the tunnel is up only for that, and when it last finished.
+    collecting: bool,
+    shared_waiting: bool,
+    collect_tunnel: bool,
+    collected_at: Option<Instant>,
     /// Last text we synced with the phone over the session, to stop ping-pong.
     last_synced: Option<String>,
     mirroring: bool,
@@ -139,11 +185,16 @@ struct App {
     no_adapter: bool,
     /// The phone is paired in Windows' Bluetooth settings: its name and address.
     paired_in_windows: Option<(String, u64)>,
-    /// Now Playing from the phone (see protocol::parse_media), when it came,
-    /// and album art by key.
+    /// Now Playing from the phone (see protocol::parse_media), and when it came.
     media: std::collections::HashMap<String, String>,
     media_received: Instant,
-    art: std::collections::HashMap<String, slint::Image>,
+    /// A picture copied on the phone, on its way over Bluetooth.
+    picture_parts: protocol::PictureParts,
+    /// When the volume was last moved here: late answers from the phone would
+    /// pull the slider back under the pointer.
+    volume_moved: Option<Instant>,
+    /// Album art by key: the cover, the glow behind the card, and its colour.
+    art: std::collections::HashMap<String, (slint::Image, slint::Image, slint::Color)>,
     /// The mirroring watchdog (see watch_session): when it last asked, and
     /// how many asks in a row went unanswered.
     session_ping_at: Instant,
@@ -166,18 +217,34 @@ struct App {
     /// Phone problems already notified about (see maintenance.rs).
     notified_issues: BTreeSet<String>,
     started_at: Instant,
+    /// New app icons came in: redraw the app list.
+    icons_changed: bool,
 }
 
 impl App {
-    fn new(window: MainWindow, settings_window: SettingsWindow, files_window: FilesWindow, codes_window: CodesWindow) -> Self {
+    fn new(window: PanelWindow, settings_window: SettingsWindow, setup_window: SetupWindow, about_window: AboutWindow, phone_window: PhoneWindow) -> Self {
         let (events_tx, events) = mpsc::channel();
         App {
-            codes: codes::Codes::new(codes_window),
+            codes: codes::Codes::new(phone_window.clone_strong()),
             files_results: None,
             files_search_root: String::new(),
             window,
             settings_window,
-            files_window,
+            setup_window,
+            about_window,
+            phone_window,
+            panel_anchor: None,
+            panel_opened: None,
+            panel_closed: None,
+            backdrop: None,
+            picture: picture::PhonePicture::load(),
+            wallpaper_asked: None,
+            files_picked: BTreeSet::new(),
+            files_rows: Default::default(),
+            files_previews: Default::default(),
+            previews: None,
+            apps: Vec::new(),
+            waiting_apps: Vec::new(),
             files_path: String::new(),
             files_entries: Vec::new(),
             files_shown: Vec::new(),
@@ -194,11 +261,21 @@ impl App {
             phone_tunnel_on: false,
             phone_paused: false,
             tunnel: None,
-            session: None,
-            session_events: None,
-            mirror_window: None,
-            mirror_size: None,
-            mirror_pointer: Rc::new(std::cell::Cell::new(Instant::now())),
+            views: Vec::new(),
+            mirroring_since: None,
+            limit_warned: false,
+            last_view: 0,
+            last_stream: 0,
+            reconnecting: false,
+            reconnect_until: None,
+            phone_ready: std::sync::Arc::new(std::sync::atomic::AtomicI32::new(-1)),
+            phone_pictures: None,
+            sync_clipboard: Default::default(),
+            open_when_mirroring: None,
+            collecting: false,
+            shared_waiting: false,
+            collect_tunnel: false,
+            collected_at: None,
             last_synced: None,
             mirroring: false,
             files_session: false,
@@ -217,6 +294,8 @@ impl App {
             paired_in_windows: None,
             media: Default::default(),
             media_received: Instant::now(),
+            picture_parts: Default::default(),
+            volume_moved: None,
             art: Default::default(),
             phone_status: Default::default(),
             session_ping_at: Instant::now(),
@@ -230,122 +309,57 @@ impl App {
             update_swap: None,
             notified_issues: BTreeSet::new(),
             started_at: Instant::now(),
+            icons_changed: false,
         }
     }
 
     fn log(&mut self, source: &str, text: &str) {
         crate::log::line(source, text);
-        self.show_log();
-    }
-
-    /// The panel shows every line the app logs, from every thread, newest
-    /// first (the text box can't follow the end by itself, and the latest line
-    /// is what you open it for). The file (Open log folder) stays in time order.
-    fn show_log(&self) {
-        if let Some(text) = crate::log::take_recent() {
-            self.window.global::<AppState>().set_log_text(text.into());
-        }
     }
 
     // MARK: - State → UI
 
     fn refresh(&self) {
-        let ui = self.window.global::<AppState>();
-        ui.set_paired(self.creds.is_paired());
-        ui.set_linked(self.linked);
-        ui.set_searching(self.searching);
-        ui.set_phone_tunnel_on(self.phone_tunnel_on);
-        ui.set_phone_paused(self.phone_paused);
-        ui.set_mirroring(self.mirroring);
-        ui.set_version(updater::version_label().into());
-        // The phone in the top bar, while it's linked.
-        let ps = &self.phone_status;
-        let battery = ps.get("battery").and_then(|b| b.parse::<i32>().ok()).filter(|b| *b >= 0);
-        ui.set_phone_battery(if self.linked { battery.unwrap_or(-1) } else { -1 });
-        ui.set_phone_charging(ps.get("charging").map(|v| v == "1").unwrap_or(false));
-        ui.set_phone_model(ps.get("model").map(|m| m.replace('_', " ")).unwrap_or_default().into());
-        ui.set_phone_mode(ps.get("mode").cloned().unwrap_or_default().into());
-        ui.set_phone_network(match ps.get("net").map(String::as_str) {
-            Some("wifi") => "Wi-Fi",
-            Some("cell") => "Mobile",
-            Some("none") => "Offline",
-            _ => "",
-        }.into());
-
-        let usb_failed = matches!(&self.error, Some((_, _, true)));
-        ui.set_usb_retry(usb_failed && !self.usb_busy && !self.connecting && !self.mirroring);
-        ui.set_windows_paired(self.paired_in_windows.is_some() && !self.linked && !self.mirroring && !self.connecting);
-        let (title, detail, tint) = if let Some((title, detail, _)) = &self.error {
-            (title.as_str(), detail.as_str(), 3)
-        } else if !self.creds.is_paired() {
-            ("Pair your phone first", "Install Bridge on the phone, turn on USB debugging, plug it in, and click Set up over USB.", 0)
-        } else if self.usb_busy {
-            ("Setting up over USB", "Follow the phone's prompts", 2)
-        } else if self.connecting {
-            ("Connecting", "Starting the tunnel and the phone's helper…", 2)
-        } else if self.mirroring {
-            ("Mirroring", "Video, audio and input over the tunnel", 1)
-        } else if self.paired_in_windows.is_some() && !self.linked {
-            ("Unpair the phone in Windows", "It's paired in Windows' Bluetooth settings, and that stops Bridge's link working: Bridge connects without pairing and encrypts the link itself. Click below to unpair it (Bridge keeps working), or remove it in Settings › Bluetooth & devices.", 2)
-        } else if self.files_session {
-            ("Connected for files", "The tunnel and the phone's helper are up for Phone files. Closing that window ends it.", 1)
-        } else if self.phone_paused {
-            ("Phone paused", "USB debugging off for banking apps", 2)
-        } else if self.linked {
-            (
-                "Phone nearby",
-                if self.phone_tunnel_on { "Bluetooth linked, and reachable from anywhere" } else { "Bluetooth linked · Mirror wakes the tunnel" },
-                1,
-            )
-        } else if !self.settings.use_bluetooth {
-            ("Phone not nearby", "Bluetooth is switched off in Bridge's settings.", 0)
-        } else if self.no_adapter {
-            ("No Bluetooth on this PC", "Notifications and clipboard need Bluetooth. Mirroring still works if the phone's tunnel is on (Anywhere).", 2)
-        } else if self.pc_bluetooth == Some(false) {
-            ("Bluetooth is off", "Turn it on in Quick Settings (Win+A) for notifications and clipboard. Mirroring still works if the phone's tunnel is on.", 2)
-        } else {
-            ("Looking for your phone", "Searching over Bluetooth. Mirroring still works if its tunnel is on.", 0)
-        };
-        ui.set_reach_title(title.into());
-        ui.set_reach_detail(if self.usb_busy { self.settings_window.global::<SettingsState>().get_usb_status() } else { detail.into() });
-        ui.set_reach_tint(tint);
-
-        ui.set_screen(Capability {
-            name: "Screen".into(),
-            detail: if self.mirroring { "Live" } else if self.phone_paused { "Paused for banking" } else if self.phone_tunnel_on || self.linked { "Ready to mirror" } else { "Needs the phone nearby, or set to Anywhere" }.into(),
-            state: if self.mirroring || self.phone_tunnel_on || self.linked { 2 } else { 0 },
-        });
-        let notif_on = self.settings.mirror_notifications;
-        ui.set_notifications(Capability {
-            name: "Notifications".into(),
-            detail: if !notif_on { "Off in Settings" } else if self.linked { "Over Bluetooth" } else if self.pc_bluetooth == Some(false) { "Bluetooth is off on this PC" } else { "When the phone is nearby" }.into(),
-            state: if notif_on && self.linked { 2 } else { 0 },
-        });
-        let clip_on = self.settings.sync_clipboard;
-        ui.set_clipboard(Capability {
-            name: "Clipboard".into(),
-            detail: if !clip_on { "Off in Settings" } else if self.linked { "Both ways, over Bluetooth" } else if self.pc_bluetooth == Some(false) { "Bluetooth is off on this PC" } else { "When the phone is nearby" }.into(),
-            state: if clip_on && self.linked { 2 } else { 0 },
-        });
+        self.sync_clipboard.set(self.settings.sync_clipboard);
+        self.phone_window.global::<FilesState>().set_save_to(self.download_dir().file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default().into());
+        self.refresh_panel();
 
         // Settings window mirrors the model.
         let st = self.settings_window.global::<SettingsState>();
         st.set_launch_at_login(self.settings.launch_at_login);
         st.set_use_bluetooth(self.settings.use_bluetooth);
         st.set_mirror_notifications(self.settings.mirror_notifications);
-        st.set_notifications_anywhere(self.settings.notifications_anywhere);
         st.set_sync_clipboard(self.settings.sync_clipboard);
-        st.set_background_clipboard(self.settings.background_clipboard);
         st.set_keep_ready(self.settings.keep_ready);
         st.set_max_size_index(match self.settings.max_size { 720 => 0, 1024 => 1, 1280 => 2, 1600 => 3, _ => 4 });
-        st.set_bitrate_mbps(self.settings.bitrate_mbps);
+        st.set_bitrate_index(BITRATES.iter().position(|b| *b >= self.settings.bitrate_mbps).unwrap_or(BITRATES.len() - 1) as i32);
         st.set_turn_screen_off(self.settings.turn_screen_off);
         st.set_mute_phone(self.settings.mute_phone);
         st.set_sync_dismiss(self.settings.sync_dismiss);
-        st.set_usb_busy(self.usb_busy);
+        st.set_paired(self.creds.is_paired());
+        st.set_tray(tray::available());
+        let on_off = |key: &str| match self.phone_status.get(key).map(String::as_str) {
+            Some("1") => "On",
+            Some(_) => "Off",
+            None => "–",
+        };
+        st.set_codes_shared(on_off("codes").into());
+        st.set_apps_while_locked(on_off("applock").into());
+        for st in [&st, &self.setup_window.global::<SettingsState>()] {
+            st.set_usb_busy(self.usb_busy);
+            st.set_usb_failed(matches!(&self.error, Some((_, _, true))));
+        }
         self.refresh_maintenance();
-        let t = &self.creds.ticket;
-        st.set_ticket_short(if t.is_empty() { "Not paired".into() } else if t.len() > 28 { format!("{}…{}", &t[..14], &t[t.len() - 8..]).into() } else { t.clone().into() });
+    }
+
+    /// What Set Up Over USB is doing, in the setup window.
+    fn set_usb_status(&self, text: &str) {
+        self.setup_window.global::<SettingsState>().set_usb_status(text.into());
+    }
+
+    fn set_pair_note(&self, text: &str) {
+        self.settings_window.global::<SettingsState>().set_pair_note(text.into());
+        self.setup_window.global::<SettingsState>().set_pair_note(text.into());
     }
 
     /// The Settings window's switches → the model, saved and applied.
@@ -355,11 +369,14 @@ impl App {
         self.settings.launch_at_login = st.get_launch_at_login();
         self.settings.use_bluetooth = st.get_use_bluetooth();
         self.settings.mirror_notifications = st.get_mirror_notifications();
-        self.settings.notifications_anywhere = st.get_notifications_anywhere();
+        if self.settings.sync_clipboard != st.get_sync_clipboard() {
+            if let Some(b) = self.ble.as_ref().filter(|_| self.linked) {
+                let _ = b.send_command(if st.get_sync_clipboard() { "pictures on" } else { "pictures off" });
+            }
+        }
         self.settings.sync_clipboard = st.get_sync_clipboard();
-        self.settings.background_clipboard = st.get_background_clipboard();
         self.settings.max_size = [720, 1024, 1280, 1600, 0][st.get_max_size_index().clamp(0, 4) as usize];
-        self.settings.bitrate_mbps = st.get_bitrate_mbps();
+        self.settings.bitrate_mbps = BITRATES[st.get_bitrate_index().clamp(0, BITRATES.len() as i32 - 1) as usize];
         self.settings.turn_screen_off = st.get_turn_screen_off();
         self.settings.mute_phone = st.get_mute_phone();
         self.settings.sync_dismiss = st.get_sync_dismiss();
@@ -434,17 +451,32 @@ impl App {
         self.refresh();
     }
 
+    /// Paste Ticket, in Settings and in the setup window.
     fn pair_from_clipboard(&mut self) {
         let text = arboard::Clipboard::new().ok().and_then(|mut c| c.get_text().ok()).unwrap_or_default();
         match store::Credentials::parse(&text) {
             Some(creds) => {
-                self.adopt(creds, "from the clipboard");
+                if self.adopt(creds, "with a ticket") {
+                    self.set_pair_note("Paired");
+                    self.setup_window.global::<SettingsState>().set_usb_done(true);
+                }
             }
             None => {
                 self.log("", "the clipboard doesn't hold a Bridge ticket (expected \"endpoint… <secret>\")");
-                notify::show("Bridge", "Nothing to pair with", "Tap Copy under Ticket on the phone first, then try again.");
+                self.set_pair_note("That isn't a ticket. Copy it in Bridge on the phone, then try again.");
             }
         }
+    }
+
+    /// The setup window, from the start.
+    fn open_setup(&mut self) {
+        let st = self.setup_window.global::<SettingsState>();
+        if !self.usb_busy {
+            st.set_usb_done(false);
+            st.set_usb_status("".into());
+            st.set_pair_note("".into());
+        }
+        show(&self.setup_window);
     }
 
     fn unpair(&mut self) {
@@ -457,19 +489,11 @@ impl App {
         }
         self.ble = None;
         self.linked = false;
+        self.phone_status.clear();
+        self.picture.forget();
+        self.set_pair_note("");
         self.log("", "unpaired");
         self.refresh();
-    }
-
-    fn rescan(&mut self) {
-        match self.ble.as_mut() {
-            Some(b) => {
-                if let Err(e) = b.start() {
-                    self.log("bluetooth", &format!("rescan failed: {e:#}"));
-                }
-            }
-            None => self.start_bluetooth(),
-        }
     }
 
     fn set_up_over_usb(&mut self) {
@@ -478,8 +502,8 @@ impl App {
         }
         self.usb_busy = true;
         self.error = None;
-        self.settings_window.global::<SettingsState>().set_usb_status("Looking for your phone on USB…".into());
-        self.log("usb", "Set up over USB");
+        self.set_usb_status("Looking for your phone…");
+        self.log("usb", "Set Up Over USB");
         usb::set_up(self.events_tx.clone());
         self.refresh();
     }
@@ -509,7 +533,7 @@ impl App {
     // MARK: - Codes
 
     fn open_codes(&mut self) {
-        let _ = self.codes.window.show();
+        self.show_phone(2);
         if self.codes.load != codes::Load::Ready || self.codes.is_stale() {
             self.request_codes();
         }
@@ -566,7 +590,6 @@ impl App {
             Some(c) => {
                 ui.set_code_visible(true);
                 ui.set_code_from(c.from.clone().into());
-                ui.set_code_app(c.app.clone().into());
                 ui.set_code_text(codes::spaced(&c.code).into());
                 ui.set_code_mail(c.app.to_lowercase().contains("mail"));
                 ui.set_code_copied(self.codes.copied_code() == Some(c.code.as_str()));
@@ -603,21 +626,21 @@ impl App {
     // MARK: - Phone files
 
     fn open_files(&mut self) {
-        let fw = &self.files_window;
+        let fw = self.phone_window.global::<FilesState>();
         fw.set_sort_key(self.settings.files_sort);
         fw.set_sort_desc(self.settings.files_sort_desc);
         fw.set_folders_first(self.settings.files_folders_first);
-        let _ = self.files_window.show();
+        self.show_phone(1);
         let path = self.files_path.clone();
         self.list_files(&path);
     }
 
     fn list_files(&mut self, path: &str) {
-        let fw = &self.files_window;
+        let fw = self.phone_window.global::<FilesState>();
         if !self.mirroring && !self.files_session {
             // No session: bring the tunnel and helper up just for files (no
             // video), and list once they're there. See connect_with().
-            fw.set_crumbs(std::rc::Rc::new(slint::VecModel::from(vec![slint::SharedString::from("Phone storage")])).into());
+            fw.set_crumbs(std::rc::Rc::new(slint::VecModel::from(vec![slint::SharedString::from("Phone")])).into());
             if self.connecting {
                 fw.set_status("Connecting to the phone…".into());
             } else if !self.creds.is_paired() {
@@ -641,28 +664,123 @@ impl App {
         // `index` is a row as shown, which the search box may have narrowed.
         let source = self.files_results.as_ref().unwrap_or(&self.files_entries);
         let Some(entry) = self.files_shown.get(index).and_then(|&i| source.get(i)).cloned() else { return };
-        // A search result's name is its path below where the search started.
-        let base = if self.files_results.is_some() { &self.files_search_root } else { &self.files_path };
-        let full = format!("{}/{}", base.trim_end_matches('/'), entry.name);
-        let entry = files::Entry { name: entry.name.rsplit('/').next().unwrap_or(&entry.name).to_string(), ..entry };
+        let full = self.entry_path(&entry);
         if entry.dir {
             self.list_files(&full);
         } else {
-            self.files_window.set_status(format!("Downloading {}…", entry.name).into());
-            let (secret, tx, lock) = (self.creds.secret.clone(), self.events_tx.clone(), self.transfer_lock.clone());
-            std::thread::spawn(move || {
-                let _guard = lock.lock();
-                let name = entry.name.clone();
-                let ptx = tx.clone();
-                let result = files::pull(&secret, &full, |done, total| {
-                    let frac = if total > 0 { done as f32 / total as f32 } else { 1.0 };
-                    let _ = ptx.send(Event::FileProgress(format!("Downloading {name} · {} of {}", files::human_size(done), files::human_size(total)), frac));
-                });
-                let _ = tx.send(Event::FileDone(
-                    result.map(|p| format!("Saved {} to Downloads", p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default())).map_err(|e| format!("{e:#}")),
-                ));
-            });
+            self.fetch(vec![files::Wanted { path: full, dir: false, size: entry.size, modified_ms: entry.modified_ms }]);
         }
+    }
+
+    /// Where files from the phone land.
+    fn download_dir(&self) -> std::path::PathBuf {
+        if self.settings.download_dir.is_empty() { files::downloads_dir() } else { self.settings.download_dir.clone().into() }
+    }
+
+    /// Copies files and folders off the phone, after whatever is moving already.
+    fn fetch(&mut self, wanted: Vec<files::Wanted>) {
+        self.phone_window.global::<FilesState>().set_status("Downloading…".into());
+        let (secret, tx, lock, into) = (self.creds.secret.clone(), self.events_tx.clone(), self.transfer_lock.clone(), self.download_dir());
+        let job = files::new_job();
+        std::thread::spawn(move || {
+            let _guard = lock.lock();
+            let result = files::fetch_all(&secret, job, &wanted, &into, &mut |label, done, total| {
+                let _ = tx.send(phone_windows::progress(&format!("Downloading {label}"), done, total));
+            });
+            let _ = tx.send(Event::FileDone(result.map_err(|e| format!("{e:#}"))));
+        });
+    }
+
+    /// The path of an entry on the phone. (A search result's name is its path
+    /// below where the search started.)
+    fn entry_path(&self, e: &files::Entry) -> String {
+        let base = if self.files_results.is_some() { &self.files_search_root } else { &self.files_path };
+        format!("{}/{}", base.trim_end_matches('/'), e.name)
+    }
+
+    fn files_source(&self) -> &Vec<files::Entry> {
+        self.files_results.as_ref().unwrap_or(&self.files_entries)
+    }
+
+    /// A row's box was ticked or cleared.
+    fn files_pick(&mut self, row: usize) {
+        use slint::Model;
+        let Some(&i) = self.files_shown.get(row) else { return };
+        if !self.files_picked.remove(&i) {
+            self.files_picked.insert(i);
+        }
+        if let Some(mut e) = self.files_rows.row_data(row) {
+            e.picked = self.files_picked.contains(&i);
+            self.files_rows.set_row_data(row, e);
+        }
+        self.phone_window.global::<FilesState>().set_picked(self.files_picked.len() as i32);
+    }
+
+    /// All of the rows on show, or none.
+    fn files_pick_all(&mut self, all: bool) {
+        self.files_picked = if all { self.files_shown.iter().copied().collect() } else { BTreeSet::new() };
+        self.render_files();
+    }
+
+    fn files_fetch_picked(&mut self) {
+        let source = self.files_source();
+        let wanted: Vec<files::Wanted> = self
+            .files_shown
+            .iter()
+            .filter(|i| self.files_picked.contains(i))
+            .filter_map(|&i| source.get(i))
+            .map(|e| files::Wanted { path: self.entry_path(e), dir: e.dir, size: e.size, modified_ms: e.modified_ms })
+            .collect();
+        if !wanted.is_empty() {
+            self.fetch(wanted);
+            self.files_pick_all(false);
+        }
+    }
+
+    /// Previews for the rows on screen that don't have one yet.
+    fn ask_previews(&mut self) {
+        let fw = self.phone_window.global::<FilesState>();
+        if !(self.mirroring || self.files_session) || self.reconnecting || !self.page_open(1) || fw.get_loading() {
+            return;
+        }
+        let first = fw.get_first_row().max(0) as usize;
+        let count = fw.get_rows_on_screen().clamp(0, 60) as usize + 2;
+        let wanted: Vec<String> = self
+            .files_shown
+            .iter()
+            .skip(first)
+            .take(count)
+            .filter_map(|&i| self.files_source().get(i))
+            .filter(|e| !e.dir && files::has_preview(&e.name))
+            .map(|e| self.entry_path(e))
+            .filter(|p| !self.files_previews.contains_key(p))
+            .collect();
+        for path in wanted {
+            let asker = self.previews.get_or_insert_with(|| {
+                let (tx, rx) = mpsc::channel();
+                let (secret, events) = (self.creds.secret.clone(), self.events_tx.clone());
+                std::thread::spawn(move || files::previews(&secret, rx, events));
+                tx
+            });
+            if asker.send(path.clone()).is_err() {
+                self.previews = None; // its stream went; a new one next time
+                return;
+            }
+            self.files_previews.insert(path, None);
+        }
+    }
+
+    fn preview_ready(&mut self, path: String, picture: Option<event::Picture>) {
+        use slint::Model;
+        let Some(p) = picture else { return };
+        let image = slint::Image::from_rgba8(slint::SharedPixelBuffer::clone_from_slice(&p.rgba, p.width, p.height));
+        let row = self.files_shown.iter().position(|&i| self.files_source().get(i).is_some_and(|e| self.entry_path(e) == path));
+        if let Some(mut e) = row.and_then(|r| self.files_rows.row_data(r)) {
+            e.thumb = image.clone();
+            e.has_thumb = true;
+            self.files_rows.set_row_data(row.unwrap(), e);
+        }
+        self.files_previews.insert(path, Some(image));
     }
 
     fn files_up(&mut self) {
@@ -676,10 +794,10 @@ impl App {
 
     fn show_listing(&mut self, resolved: String, entries: Vec<files::Entry>) {
         const ROOT: &str = "/storage/emulated/0";
-        let fw = &self.files_window;
+        let fw = self.phone_window.global::<FilesState>();
         fw.set_loading(false);
         let crumbs: Vec<slint::SharedString> = match resolved.strip_prefix(ROOT) {
-            Some(rest) => std::iter::once("Phone storage".to_string())
+            Some(rest) => std::iter::once("Phone".to_string())
                 .chain(rest.split('/').filter(|p| !p.is_empty()).map(String::from))
                 .map(Into::into)
                 .collect(),
@@ -693,6 +811,10 @@ impl App {
         self.files_results = None;
         self.files_path = resolved;
         self.files_entries = entries;
+        self.files_picked.clear();
+        if self.files_previews.len() > 2_000 {
+            self.files_previews.clear();
+        }
         self.render_files();
     }
 
@@ -707,20 +829,27 @@ impl App {
             .filter(|&i| searching_phone || needle.is_empty() || source[i].name.to_lowercase().contains(&needle))
             .collect();
         let (key, desc, folders_first) = (self.settings.files_sort, self.settings.files_sort_desc, self.settings.files_folders_first);
-        shown.sort_by(|&a, &b| {
-            let (a, b) = (&source[a], &source[b]);
+        // The keys once per file, not once per comparison: a camera folder has thousands.
+        let keys: Vec<(String, String)> = source
+            .iter()
+            .map(|e| {
+                let name = leaf(e).to_lowercase();
+                let ext = if key == 3 { name.rsplit_once('.').map(|(_, x)| x.to_string()).unwrap_or_default() } else { String::new() };
+                (name, ext)
+            })
+            .collect();
+        shown.sort_unstable_by(|&i, &j| {
+            let (a, b) = (&source[i], &source[j]);
             if folders_first && a.dir != b.dir {
                 return b.dir.cmp(&a.dir);
             }
-            let (an, bn) = (leaf(a).to_lowercase(), leaf(b).to_lowercase());
-            let ext = |n: &str| n.rsplit_once('.').map(|(_, e)| e.to_string()).unwrap_or_default();
             let order = match key {
                 1 => a.modified_ms.cmp(&b.modified_ms),
                 2 => a.size.cmp(&b.size),
-                3 => ext(&an).cmp(&ext(&bn)),
+                3 => keys[i].1.cmp(&keys[j].1),
                 _ => std::cmp::Ordering::Equal,
             }
-            .then_with(|| an.cmp(&bn));
+            .then_with(|| keys[i].0.cmp(&keys[j].0));
             if desc { order.reverse() } else { order }
         });
         let rows: Vec<FileEntry> = shown
@@ -730,43 +859,47 @@ impl App {
                 let when = chrono::DateTime::from_timestamp_millis(e.modified_ms)
                     .map(|d| d.with_timezone(&chrono::Local).format("%-d %b %Y, %H:%M").to_string())
                     .unwrap_or_default();
-                let mut detail = if e.dir { when } else { format!("{} · {when}", files::human_size(e.size)) };
-                if searching_phone {
-                    let folder = e.name.rsplit_once('/').map(|(d, _)| d.replace('/', " › ")).unwrap_or_else(|| "Phone storage".into());
-                    detail = format!("{detail} · in {folder}");
-                }
-                FileEntry { name: leaf(e).into(), detail: detail.into(), is_dir: e.dir }
+                let folder = if searching_phone {
+                    e.name.rsplit_once('/').map(|(d, _)| d.replace('/', " › ")).unwrap_or_else(|| "Phone".into())
+                } else {
+                    String::new()
+                };
+                let size = if e.dir { String::new() } else { files::human_size(e.size) };
+                let thumb = self.files_previews.get(&self.entry_path(e)).cloned().flatten();
+                FileEntry { name: leaf(e).into(), folder: folder.into(), date: when.into(), size: size.into(), is_dir: e.dir, picked: self.files_picked.contains(&i), has_thumb: thumb.is_some(), thumb: thumb.unwrap_or_default() }
             })
             .collect();
         let total = source.len();
         self.files_shown = shown;
-        let fw = &self.files_window;
-        fw.set_entries(std::rc::Rc::new(slint::VecModel::from(rows)).into());
+        let fw = self.phone_window.global::<FilesState>();
+        self.files_rows = Rc::new(slint::VecModel::from(rows));
+        fw.set_entries(self.files_rows.clone().into());
+        fw.set_picked(self.files_picked.len() as i32);
         fw.set_status(if searching_phone {
             if total == 0 { "Nothing on the phone matches".into() } else { format!("{total}{} found on the phone", if total >= 500 { "+" } else { "" }).into() }
         } else if total == 0 {
-            "Empty folder".into()
+            "Nothing in this folder. Drop files here to send them.".into()
         } else if needle.is_empty() {
-            format!("{total} items").into()
+            format!("{total} item{}. Drop files here to send them.", if total == 1 { "" } else { "s" }).into()
         } else {
-            format!("{} of {total} items match", self.files_shown.len()).into()
+            format!("{} of {total} match", self.files_shown.len()).into()
         });
     }
 
     /// Whole-phone search for the words in the search box.
     fn search_files(&mut self) {
         let words = self.files_filter.trim().to_string();
-        if self.files_window.get_scope() != 1 || words.is_empty() {
+        if self.phone_window.global::<FilesState>().get_scope() != 1 || words.is_empty() {
             self.files_results = None;
             self.render_files();
             return;
         }
         if !self.mirroring && !self.files_session {
-            self.files_window.set_status("Not connected yet: wait for the folder to load, then search again.".into());
+            self.phone_window.global::<FilesState>().set_status("Not connected yet: wait for the folder to load, then search again.".into());
             return;
         }
-        self.files_window.set_searching(true);
-        self.files_window.set_status("Searching the phone…".into());
+        self.phone_window.global::<FilesState>().set_searching(true);
+        self.phone_window.global::<FilesState>().set_status("Searching the phone…".into());
         let (secret, tx) = (self.creds.secret.clone(), self.events_tx.clone());
         std::thread::spawn(move || {
             let _ = tx.send(Event::FilesFound(files::find(&secret, "", &words).map_err(|e| format!("{e:#}"))));
@@ -784,9 +917,9 @@ impl App {
     /// A progress bar on the files window and, while mirroring, over the
     /// bottom of the phone window, like Blip's.
     fn show_transfer(&mut self, text: &str, frac: f32) {
-        self.files_window.set_status(text.into());
-        self.files_window.set_progress(frac);
-        if let Some(w) = &self.mirror_window {
+        self.phone_window.global::<FilesState>().set_status(text.into());
+        self.phone_window.global::<FilesState>().set_progress(frac);
+        if let Some(w) = self.main_view().map(|v| &v.window) {
             w.set_transfer_text(text.into());
             w.set_transfer_progress(frac);
             w.set_transfer_visible(true);
@@ -795,8 +928,8 @@ impl App {
 
     /// The result stays on the bar for a few seconds, then the bar goes.
     fn end_transfer(&mut self, text: String) {
-        self.files_window.set_progress(-1.0);
-        if let Some(w) = &self.mirror_window {
+        self.phone_window.global::<FilesState>().set_progress(-1.0);
+        if let Some(w) = self.main_view().map(|v| &v.window) {
             w.set_transfer_text(text.into());
             w.set_transfer_progress(1.0);
             let weak = w.as_weak();
@@ -806,36 +939,6 @@ impl App {
                 }
             });
         }
-    }
-
-    /// Video alone can't tell us the phone is gone: a still screen sends
-    /// nothing for a long time, and dumbpipe keeps the local socket open after
-    /// the far end vanishes, so the picture just froze (for up to the 10-minute
-    /// read timeout). As on the Mac: ask the phone something small every 15 s
-    /// while mirroring or the files window holds the tunnel, and end it after
-    /// two silences. When dumbpipe says it lost its relay, ask sooner: 8 s
-    /// later, giving iroh a moment to find it again by itself.
-    fn watch_session(&mut self) {
-        if !self.mirroring && !self.files_session {
-            self.session_ping_misses = 0;
-            self.session_ping_at = Instant::now();
-            return;
-        }
-        if self.tunnel.as_ref().is_some_and(|t| t.take_relay_trouble()) {
-            let soon = Instant::now().checked_sub(Duration::from_secs(7)).unwrap_or_else(Instant::now);
-            if soon < self.session_ping_at {
-                self.session_ping_at = soon;
-            }
-        }
-        if self.session_ping_at.elapsed() < Duration::from_secs(15) {
-            return;
-        }
-        self.session_ping_at = Instant::now();
-        let (secret, tx) = (self.creds.secret.clone(), self.events_tx.clone());
-        std::thread::spawn(move || {
-            let ok = tunnel::control(&secret, "STATUS", Duration::from_secs(6)).is_ok();
-            let _ = tx.send(Event::SessionPing(ok));
-        });
     }
 
     /// Now Playing → the card. Called when the phone sends something and on
@@ -855,36 +958,83 @@ impl App {
         let now = pos + if playing { self.media_received.elapsed().as_secs_f64() * 1000.0 } else { 0.0 };
         let now = if dur > 0.0 { now.min(dur) } else { now };
         ui.set_media_title(m.get("title").cloned().unwrap_or_default().into());
-        let sub: Vec<&str> = [m.get("artist"), m.get("app")].into_iter().flatten().map(String::as_str).filter(|s| !s.is_empty()).collect();
-        ui.set_media_subtitle(sub.join(" · ").into());
+        ui.set_media_artist(m.get("artist").cloned().unwrap_or_default().into());
+        ui.set_media_app(m.get("app").cloned().unwrap_or_default().into());
         ui.set_media_playing(playing);
         ui.set_media_position(if dur > 0.0 { (now / dur) as f32 } else { 0.0 });
         ui.set_media_elapsed(if dur > 0.0 { clock(now).into() } else { "".into() });
         ui.set_media_length(if dur > 0.0 { clock(dur).into() } else { "".into() });
         match m.get("art").and_then(|k| self.art.get(k)) {
-            Some(img) => {
-                ui.set_media_art(img.clone());
+            Some((cover, glow, color)) => {
+                ui.set_media_color(*color);
+                ui.set_media_art(cover.clone());
+                ui.set_media_glow(glow.clone());
                 ui.set_media_has_art(true);
             }
-            None => ui.set_media_has_art(false),
+            None => {
+                ui.set_media_has_art(false);
+                ui.set_media_color(picture::PLAIN);
+            }
         }
+        let step = |k| m.get(k).and_then(|v| v.parse::<f32>().ok());
+        ui.set_media_volume(match (step("vol"), step("volmax")) {
+            (Some(v), Some(max)) if max > 0.0 => (v / max).clamp(0.0, 1.0),
+            _ => -1.0,
+        });
     }
 
     // MARK: - Tunnel and mirroring
 
-    fn toggle_phone_tunnel(&mut self) {
-        let on = !self.phone_tunnel_on;
-        if let Some(b) = &self.ble {
-            let _ = b.send_command(if on { "tunnel on" } else { "tunnel off" });
-            self.log("bluetooth", if on { "asked the phone to start its tunnel" } else { "asked the phone to stop its tunnel" });
+    /// Whether the phone's app is 0.4.0 or later (it reports this since then).
+    fn knows_modes(&self) -> bool {
+        self.phone_status.contains_key("applock")
+    }
+
+    fn anywhere(&self) -> bool {
+        if self.knows_modes() { self.phone_status.get("mode").map(String::as_str) == Some("anywhere") } else { self.phone_tunnel_on }
+    }
+
+    /// A picture was copied here. With a phone or app window open it goes when it's
+    /// pasted there, full size; otherwise now, small, over Bluetooth.
+    fn offer_picture(&self) {
+        #[cfg(windows)]
+        if self.linked && self.any_session().is_none() && self.phone_status.get("pics").is_some_and(|v| v == "1") {
+            let tx = self.events_tx.clone();
+            std::thread::spawn(move || {
+                if let Ok((mime, bytes)) = clipboard::light_picture() {
+                    let _ = tx.send(Event::PictureReady(mime, bytes));
+                }
+            });
         }
     }
 
-    fn pause_phone(&mut self) {
-        if let Some(b) = &self.ble {
-            let _ = b.send_command("pause 15");
-            self.log("phone", "asked the phone to pause USB debugging for 15 minutes");
+    /// The panel's switch: the mode itself, as if chosen on the phone.
+    fn set_anywhere(&mut self, on: bool) {
+        let Some(b) = self.ble.as_ref().filter(|_| self.linked) else { return };
+        if self.knows_modes() {
+            let mode = if on { "anywhere" } else { "nearby" };
+            let _ = b.send_command(&format!("mode {mode}"));
+            self.phone_status.insert("mode".into(), mode.into()); // the phone's next status confirms it
+        } else {
+            // An older phone app only knows its tunnel.
+            let _ = b.send_command(if on { "tunnel on" } else { "tunnel off" });
+            self.phone_tunnel_on = on;
         }
+        self.log("phone", &format!("asked the phone to switch to {}", if on { "Anywhere" } else { "Nearby" }));
+        self.refresh();
+    }
+
+    /// Pause for Banking, or the end of it.
+    fn toggle_pause(&mut self) {
+        let Some(b) = self.ble.as_ref().filter(|_| self.linked) else { return };
+        let pause = !self.phone_paused;
+        if !pause && !self.knows_modes() {
+            return; // an older phone app only resumes by itself
+        }
+        let _ = b.send_command(if !pause { "resume" } else if self.knows_modes() { "pause" } else { "pause 15" });
+        self.phone_paused = pause;
+        self.log("phone", if pause { "asked the phone to pause USB debugging" } else { "asked the phone to resume" });
+        self.refresh();
     }
 
     fn wake_phone_tunnel(&mut self) {
@@ -899,360 +1049,29 @@ impl App {
         }
     }
 
-    /// Mirror Phone: wake the tunnel if needed, connect, START.
-    fn connect(&mut self) {
-        if self.files_session && !self.mirroring {
-            // The tunnel and helper are already up for the files window:
-            // just open the video.
-            match self.open_session() {
-                Ok(()) => self.mirroring = true,
-                Err(e) => {
-                    self.log("", &format!("couldn't start mirroring: {e:#}"));
-                    self.error = Some(("Couldn't mirror".into(), format!("{e:#}"), false));
-                }
-            }
-            self.refresh();
-            return;
-        }
-        self.connect_with(false);
-    }
-
-    /// Tunnel up (waking it over Bluetooth if needed), then START the helper.
-    /// `for_files`: stop there, for the files window, instead of opening video.
-    fn connect_with(&mut self, for_files: bool) {
-        if self.mirroring || self.tunnel.is_some() {
-            return;
-        }
-        use std::sync::atomic::Ordering;
-        let attempt = self.attempt.fetch_add(1, Ordering::SeqCst) + 1;
-        self.connect_for_files = for_files;
-        self.connecting = true;
-        self.error = None;
-        self.woke_tunnel = false;
-        self.window.global::<AppState>().set_busy(true);
-        self.refresh();
-        let need_wake = self.linked && !self.phone_tunnel_on;
-        if !self.linked {
-            // We can't see the phone's state without Bluetooth; say what's needed
-            // rather than waiting half a minute for a tunnel that may be off.
-            // If the link comes up while we're trying, handle() wakes it then.
-            self.log("", "no Bluetooth link yet: mirroring needs the phone's tunnel, or Bluetooth to wake it");
-        }
-        if need_wake {
-            self.wake_phone_tunnel();
-        }
-        let ticket = self.creds.ticket.clone();
-        match tunnel::Tunnel::start(&ticket) {
-            Ok(t) => self.tunnel = Some(t),
-            Err(e) => {
-                self.log("tunnel", &format!("{e:#}"));
-                self.fail(format!("{e:#}"));
-                return;
-            }
-        }
-        // START over the tunnel, on a thread: dumbpipe needs a moment to find the phone.
-        let secret = self.creds.secret.clone();
-        let events = self.events_tx.clone();
-        let current = self.attempt.clone();
-        std::thread::spawn(move || {
-            if need_wake {
-                std::thread::sleep(Duration::from_secs(4)); // let the phone reach a relay
-            }
-            let mut result = Err("the phone didn't answer over the tunnel".to_string());
-            for try_ in 1..=12 {
-                std::thread::sleep(Duration::from_secs(2));
-                if current.load(Ordering::SeqCst) != attempt {
-                    return; // cancelled, or superseded by a newer Connect
-                }
-                match tunnel::control(&secret, &format!("START by={}", computer_name()), Duration::from_secs(40)) {
-                    Ok(r) if r.starts_with("OK") => { result = Ok(r); break; }
-                    Ok(r) => { crate::log!("phone", "START: {r}"); result = Err(r); break; }
-                    Err(e) => crate::log!("phone", "START {try_}/12: {e:#}"),
-                }
-            }
-            let _ = events.send(Event::Connected(attempt, result));
-        });
-    }
-
-    /// The video/audio/control streams and the window they show in.
-    fn open_session(&mut self) -> anyhow::Result<()> {
-        let st = &self.settings;
-        let mut options = format!("max_size={} video_bit_rate={}000000", st.max_size, st.bitrate_mbps);
-        if st.turn_screen_off {
-            options.push_str(" power_off_on_close=false");
-        }
-        // "playback" capture takes the audio away from the speaker (Android 13+);
-        // audio_dup gives it back, i.e. the phone keeps playing too.
-        options.push_str(if st.mute_phone { " audio_source=playback" } else { " audio_source=playback audio_dup=true" });
-
-        let (tx, rx) = mpsc::channel();
-        let tx_close = tx.clone();
-        let window = MirrorWindow::new()?;
-        // Frames land on the UI thread straight from the video thread. If the
-        // UI hasn't drawn the last one yet, the newer frame replaces it: we
-        // want the latest picture, not every picture.
-        let pending: std::sync::Arc<std::sync::Mutex<Option<video::Frame>>> = Default::default();
-        let sink_pending = pending.clone();
-        let sink_window = window.as_weak();
-        let frames: session::FrameSink = std::sync::Arc::new(move |f: video::Frame| {
-            let was_empty = { let mut p = sink_pending.lock().unwrap(); let e = p.is_none(); *p = Some(f); e };
-            if !was_empty {
-                return; // a draw is already queued; it will pick up this newer frame
-            }
-            let pending = sink_pending.clone();
-            let _ = sink_window.upgrade_in_event_loop(move |win| {
-                if let Some(f) = pending.lock().unwrap().take() {
-                    let mut buf = slint::SharedPixelBuffer::<slint::Rgba8Pixel>::new(f.width, f.height);
-                    buf.make_mut_bytes().copy_from_slice(&f.rgba);
-                    win.set_frame(slint::Image::from_rgba8(buf));
-                }
-            });
-        });
-        let session = session::Session::start(&self.creds.secret, &options, tx, frames)?;
-        if st.turn_screen_off {
-            session.send(&scrcpy::display_power(false));
-        }
-
-        // Input → scrcpy control messages. The window reports image-pixel
-        // coordinates; the phone wants them relative to the video size it sent.
-        let s = Rc::new(RefCell::new(None::<std::sync::Arc<session::Session>>));
-        let session = std::sync::Arc::new(session);
-        *s.borrow_mut() = Some(session.clone());
-        let size = Rc::new(RefCell::new((0u16, 0u16)));
-        let (s1, z1) = (s.clone(), size.clone());
-        let first_input = Rc::new(std::cell::Cell::new(true));
-        let pointer_seen = self.mirror_pointer.clone();
-        window.on_pointer(move |x, y, kind, button| {
-            pointer_seen.set(Instant::now());
-            let Some(sess) = s1.borrow().clone() else { return };
-            let (w, h) = *z1.borrow();
-            if first_input.replace(false) {
-                crate::log!("input", "first pointer event at ({x}, {y}) on a {w}×{h} video");
-            }
-            if w == 0 {
-                crate::log!("input", "pointer dropped: the video size isn't known yet");
-                return;
-            }
-            let p = scrcpy::Position { x, y, width: w, height: h };
-            let msg = match (kind, button) {
-                (0, 1) => scrcpy::back(true),
-                (1, 1) => scrcpy::back(false),
-                (0, _) => scrcpy::touch(scrcpy::ACTION_DOWN, p, true),
-                (1, _) => scrcpy::touch(scrcpy::ACTION_UP, p, false),
-                (2, _) => scrcpy::touch(scrcpy::ACTION_MOVE, p, true),
-                _ => scrcpy::hover(p),
-            };
-            sess.send(&msg);
-        });
-        let (s2, z2) = (s.clone(), size.clone());
-        window.on_scroll(move |x, y, dx, dy| {
-            let Some(sess) = s2.borrow().clone() else { return };
-            let (w, h) = *z2.borrow();
-            if w == 0 { return; }
-            sess.send(&scrcpy::scroll(scrcpy::Position { x, y, width: w, height: h }, dx / 20.0, dy / 20.0));
-        });
-        let s3 = s.clone();
-        window.on_key(move |text, mods, down| {
-            let Some(sess) = s3.borrow().clone() else { return };
-            let text = text.to_string();
-            let ctrl = mods & 1 != 0;
-            let shift = mods & 2 != 0;
-            let alt = mods & 4 != 0;
-            use scrcpy::android_key as k;
-            // Ctrl+letter shortcuts, the Mac's ⌘ ones.
-            if ctrl {
-                let target = match text.as_str() {
-                    "b" => Some(k::BACK), "h" => Some(k::HOME), "r" => Some(k::APP_SWITCH), "p" => Some(k::POWER),
-                    _ => None,
-                };
-                if let Some(code) = target {
-                    sess.send(&scrcpy::key(down, code, 0));
-                    return;
-                }
-                if text == "n" && down { sess.send(&scrcpy::simple(scrcpy::EXPAND_NOTIFICATION_PANEL)); return; }
-                if text == "o" && down { sess.send(&scrcpy::display_power(false)); return; }
-            }
-            // Special keys arrive as private-use characters in Slint's key text.
-            let special = match text.chars().next() {
-                Some('\u{F700}') => Some(k::DPAD_UP), Some('\u{F701}') => Some(k::DPAD_DOWN),
-                Some('\u{F702}') => Some(k::DPAD_LEFT), Some('\u{F703}') => Some(k::DPAD_RIGHT),
-                Some('\n') | Some('\r') => Some(k::ENTER), Some('\u{8}') => Some(k::DEL), Some('\u{7F}') => Some(k::FORWARD_DEL),
-                Some('\u{1B}') => Some(k::ESCAPE), Some('\t') => Some(k::TAB),
-                Some('\u{F729}') => Some(k::MOVE_HOME), Some('\u{F72B}') => Some(k::MOVE_END),
-                Some('\u{F72C}') => Some(k::PAGE_UP), Some('\u{F72D}') => Some(k::PAGE_DOWN),
-                _ => None,
-            };
-            let meta = (if shift { k::META_SHIFT } else { 0 }) | (if ctrl { k::META_CTRL } else { 0 }) | (if alt { k::META_ALT } else { 0 });
-            if let Some(code) = special {
-                sess.send(&scrcpy::key(down, code, meta));
-                return;
-            }
-            let mut chars = text.chars();
-            if let (Some(c), None) = (chars.next(), chars.next()) {
-                if let Some(code) = k::for_char(c) {
-                    // Letters and digits as keycodes so shortcuts and the PIN pad work.
-                    let m = meta | if c.is_ascii_uppercase() { k::META_SHIFT } else { 0 };
-                    sess.send(&scrcpy::key(down, code, m));
-                    return;
-                }
-                if down && !c.is_control() && !ctrl && !alt {
-                    sess.send(&scrcpy::text(&text));
-                }
-            } else if down && !text.is_empty() && !ctrl && !alt {
-                sess.send(&scrcpy::text(&text));
-            }
-        });
-        // The bar beside the picture: the same keys and messages as the shortcuts.
-        let s4 = s.clone();
-        let tx_bar = self.events_tx.clone();
-        let screen_off = Rc::new(std::cell::Cell::new(false));
-        window.on_bar(move |action| {
-            if action.as_str() == "files" {
-                let _ = tx_bar.send(Event::OpenFiles);
-                return;
-            }
-            let Some(sess) = s4.borrow().clone() else { return };
-            use scrcpy::android_key as k;
-            let press = |code: i32| {
-                sess.send(&scrcpy::key(true, code, 0));
-                sess.send(&scrcpy::key(false, code, 0));
-            };
-            match action.as_str() {
-                "back" => press(k::BACK),
-                "home" => press(k::HOME),
-                "recents" => press(k::APP_SWITCH),
-                "volume-up" => press(24),
-                "volume-down" => press(25),
-                "screenshot" => press(120),                      // KEYCODE_SYSRQ
-                "rotate" => sess.send(&scrcpy::simple(11)),       // scrcpy ROTATE_DEVICE
-                "notifications" => sess.send(&scrcpy::simple(scrcpy::EXPAND_NOTIFICATION_PANEL)),
-                // The phone's own power key, for phones without tap-to-wake.
-                "power" => press(k::POWER),
-                "screen-off" => {
-                    screen_off.set(!screen_off.get());
-                    sess.send(&scrcpy::display_power(!screen_off.get()));
-                }
-                _ => {}
-            }
-        });
-        // Closing the window ends the session, via the same path a dead stream takes.
-        let closer = tx_close.clone();
-        window.window().on_close_requested(move || {
-            let _ = closer.send(SessionEvent::Ended("window closed".into()));
-            slint::CloseRequestResponse::HideWindow
-        });
-        accept_drops(window.window(), self.creds.secret.clone(), self.events_tx.clone(), self.transfer_lock.clone());
-        let _ = window.show();
-        self.session_events = Some(rx);
-        self.session = Some(session);
-        self.mirror_window = Some(window);
-        self.mirror_size = Some(size);
-        self.last_synced = None;
-        Ok(())
-    }
-
-    fn fail(&mut self, message: String) {
-        self.log("", &format!("error: {message}"));   // the raw text, for the log
-        let message = friendly(&message);
-        self.connecting = false;
-        // We switched the phone's tunnel on for this; it costs battery and
-        // data all the while, so put it back if nothing came of it.
-        if self.woke_tunnel && self.linked {
-            if let Some(b) = &self.ble {
-                let _ = b.send_command("tunnel off");
-                self.log("bluetooth", "asked the phone to stop its tunnel again");
-            }
-        }
-        self.woke_tunnel = false;
-        self.window.global::<AppState>().set_busy(false);
-        if self.connect_for_files {
-            self.files_window.set_loading(false);
-            self.files_window.set_status(format!("Couldn't connect: {message}").into());
-        }
-        self.error = Some(("Couldn't connect".into(), message, false));
-        if let Some(mut t) = self.tunnel.take() {
-            t.stop();
-        }
-        self.refresh();
-    }
-
-    fn disconnect(&mut self) {
-        if !self.mirroring && !self.connecting && !self.files_session && self.tunnel.is_none() {
-            return;
-        }
-        // A cancelled connect may have STARTed the helper; so has a files session.
-        let was_mirroring = self.mirroring || self.connecting || self.files_session;
-        self.mirroring = false;
-        self.connecting = false;
-        self.files_session = false;
-        self.woke_tunnel = false;   // "session over" below settles the tunnel
-        self.files_window.set_status("Disconnected from the phone. Refresh to connect again.".into());
-        self.files_window.set_loading(false);
-        if let Some(sess) = self.session.take() {
-            sess.stop();
-        }
-        self.session_events = None;
-        if let Some(w) = self.mirror_window.take() {
-            let _ = w.hide();
-        }
-        self.mirror_size = None;
-        self.attempt.fetch_add(1, std::sync::atomic::Ordering::SeqCst);   // stops any in-flight START thread
-        self.window.global::<AppState>().set_busy(false);
-        let tunnel = self.tunnel.take();
-        if was_mirroring && self.linked {
-            if let Some(b) = &self.ble {
-                // The phone stops the helper and, in Nearby mode, its tunnel.
-                let _ = b.send_command("session over");
-            }
-            self.log("phone", "told the phone over Bluetooth");
-            if let Some(mut t) = tunnel {
-                t.stop();
-            }
-        } else {
-            // No Bluetooth: STOP has to go through the tunnel, so the tunnel
-            // must outlive the request. Send, wait for the reply, then stop it.
-            let secret = self.creds.secret.clone();
-            let was = was_mirroring;
-            std::thread::spawn(move || {
-                let mut tunnel = tunnel;
-                if was {
-                    match tunnel::control(&secret, "STOP", Duration::from_secs(10)) {
-                        Ok(r) => crate::log!("phone", "{r}"),
-                        Err(e) => crate::log!("phone", "couldn't reach the phone to stop: {e:#}"),
-                    }
-                    // The phone switches its own tunnel off a moment after replying.
-                    std::thread::sleep(Duration::from_millis(2500));
-                }
-                if let Some(t) = tunnel.as_mut() {
-                    t.stop();
-                }
-            });
-        }
-        self.refresh();
-    }
-
     // MARK: - Events
 
     fn poll(&mut self) {
         while let Ok(event) = self.events.try_recv() {
             self.handle(event);
         }
-        self.show_log();   // lines logged from other threads since the last tick
+        if std::mem::take(&mut self.icons_changed) && self.page_open(0) {
+            self.render_apps();
+        }
         self.show_media(); // the Now Playing clock
+        self.show_clock();
         self.codes_tick();
         self.watch_session();
-        if let Some(w) = &self.mirror_window {
-            w.set_bar_awake(self.mirror_pointer.get().elapsed() < Duration::from_secs(3));
-        }
-        self.poll_session();
-        if self.settings.sync_clipboard && (self.linked || self.mirroring) {
+        self.poll_sessions();
+        self.ask_previews();
+        if self.settings.sync_clipboard && (self.linked || self.any_session().is_some()) {
             if let Some(text) = self.clipboard.poll() {
                 if self.last_synced.as_deref() == Some(text.as_str()) {
                     // our own write coming back
-                } else if let Some(sess) = &self.session {
+                } else if let Some(sess) = self.any_session() {
                     // In a session the clipboard rides scrcpy's control socket: free.
                     self.last_synced = Some(text.clone());
-                    sess.send(&scrcpy::clipboard(&text));
+                    sess.send(&scrcpy::clipboard(&text, false));
                     self.log("clipboard", "sent to the phone (session)");
                 } else if let Some(b) = &self.ble {
                     match b.send(Kind::Clipboard, &text) {
@@ -1261,6 +1080,9 @@ impl App {
                     }
                 }
             }
+        }
+        if std::mem::take(&mut self.clipboard.picture_copied) {
+            self.offer_picture();
         }
         if let Some(at) = self.retry_ble_at {
             if Instant::now() >= at && self.ble.is_none() {
@@ -1286,6 +1108,9 @@ impl App {
                 b.tick();
             }
             self.maybe_check_updates();
+            if self.has_apps() && power::locked() {
+                self.close_app_windows("this PC was locked");
+            }
             if self.linked {
                 self.report_twins(false);
             }
@@ -1293,60 +1118,16 @@ impl App {
                 if !t.is_running() {
                     self.log("tunnel", "dumbpipe exited");
                     self.tunnel = None;
-                    if self.mirroring || self.connecting || self.files_session {
-                        // Close the session and its window properly (this used
-                        // to leave both up, with disconnect() then refusing to
-                        // run because it saw no tunnel and no mirroring).
+                    if self.connecting {
                         self.disconnect();
                         self.fail("the tunnel dropped".into());
+                    } else {
+                        // With a session this looks for the phone again; without
+                        // one (or while already looking) there's nothing to do.
+                        self.connection_lost("the tunnel stopped");
                     }
                 }
             }
-        }
-    }
-
-    /// Frames, size changes, clipboard and the end of the stream.
-    fn poll_session(&mut self) {
-        let Some(rx) = self.session_events.as_ref() else { return };
-        let mut ended = None;
-        let mut others = Vec::new();
-        while let Ok(e) = rx.try_recv() {
-            match e {
-                SessionEvent::Ended(why) => { ended = Some(why); break; }
-                other => others.push(other),
-            }
-        }
-        for e in others {
-            match e {
-                SessionEvent::Size(w, h) => {
-                    if let Some(cell) = &self.mirror_size {
-                        *cell.borrow_mut() = (w as u16, h as u16);
-                    }
-                    if let Some(win) = &self.mirror_window {
-                        win.set_video_width(w as f32);
-                        win.set_video_height(h as f32);
-                    }
-                }
-                SessionEvent::Clipboard(text) => {
-                    if self.settings.sync_clipboard && self.last_synced.as_deref() != Some(text.as_str()) {
-                        self.last_synced = Some(text.clone());
-                        self.clipboard.set(&text);
-                        self.log("clipboard", "from the phone (session)");
-                    }
-                }
-                SessionEvent::Log(line) => self.log("video", &line),
-                SessionEvent::Device(name) => {
-                    if let Some(win) = &self.mirror_window {
-                        win.set_phone_name(name.into());
-                    }
-                }
-                _ => {}
-            }
-        }
-        if let Some(why) = ended {
-            self.log("", &format!("mirroring ended: {why}"));
-            self.disconnect();
-            self.refresh();
         }
     }
 
@@ -1368,6 +1149,7 @@ impl App {
                     // Who we are, for the phone's Computers list and chips.
                     let _ = b.send_command(&format!("hello {PLATFORM} {}", computer_name()));
                     let _ = b.send_command("status");
+                    let _ = b.send_command(if self.settings.sync_clipboard { "pictures on" } else { "pictures off" });
                 }
             }
             Event::Dropped(why) => {
@@ -1432,7 +1214,12 @@ impl App {
                     let _ = b.send_command(&format!("dismiss {id}"));
                 }
             }
-            Event::Media(fields) => {
+            Event::Media(mut fields) => {
+                if self.volume_moved.is_some_and(|t| t.elapsed() < Duration::from_secs(1)) && fields.contains_key("vol") {
+                    if let Some(mine) = self.media.get("vol") {
+                        fields.insert("vol".into(), mine.clone());
+                    }
+                }
                 self.media = fields;
                 self.media_received = Instant::now();
                 self.show_media();
@@ -1442,6 +1229,8 @@ impl App {
                     Ok(img) => {
                         let rgba = img.into_rgba8();
                         let (w, h) = rgba.dimensions();
+                        let glow = picture::glow(&rgba);
+                        let color = picture::color(&rgba);
                         let buf = slint::SharedPixelBuffer::<slint::Rgba8Pixel>::clone_from_slice(rgba.as_raw(), w, h);
                         if self.art.len() > 30 {
                             // Keep the current cover; drop the rest.
@@ -1452,22 +1241,24 @@ impl App {
                         if self.media.get("art").map(|a| a.is_empty()).unwrap_or(false) {
                             self.media.insert("art".into(), key.clone());
                         }
-                        self.art.insert(key, slint::Image::from_rgba8(buf));
+                        self.art.insert(key, (slint::Image::from_rgba8(buf), glow, color));
                         self.show_media();
                     }
                     Err(e) => self.log("media", &format!("couldn't read the album art: {e}")),
                 }
             }
+            Event::Wallpaper(text) => self.picture.receive(&text),
             Event::Icon { package, png } => {
                 let _ = std::fs::create_dir_all(notify::icon_dir());
                 match std::fs::write(notify::icon_path(&package), &png) {
-                    Ok(()) => self.log("notify", &format!("cached the icon for {package}")),
+                    // (Fetched for the app list, they come by the dozen: drawn once at the end of a tick.)
+                    Ok(()) => self.icons_changed = true,
                     Err(e) => self.log("notify", &format!("couldn't cache the icon for {package}: {e}")),
                 }
             }
             Event::FilesFound(result) => {
-                self.files_window.set_searching(false);
-                if self.files_window.get_scope() != 1 {
+                self.phone_window.global::<FilesState>().set_searching(false);
+                if self.phone_window.global::<FilesState>().get_scope() != 1 {
                     return;   // switched back to This folder meanwhile
                 }
                 match result {
@@ -1477,7 +1268,7 @@ impl App {
                         self.render_files();
                     }
                     Err(e) => {
-                        self.files_window.set_status(format!("Couldn't search: {}", friendly(&e)).into());
+                        self.phone_window.global::<FilesState>().set_status(format!("Couldn't search: {}", friendly(&e)).into());
                         self.log("files", &e);
                     }
                 }
@@ -1487,8 +1278,8 @@ impl App {
                 match result {
                     Ok((resolved, entries)) => self.show_listing(resolved, entries),
                     Err(e) => {
-                        self.files_window.set_loading(false);
-                        self.files_window.set_status(friendly(&e).into());
+                        self.phone_window.global::<FilesState>().set_loading(false);
+                        self.phone_window.global::<FilesState>().set_status(friendly(&e).into());
                         self.log("files", &e);
                     }
                 }
@@ -1516,28 +1307,87 @@ impl App {
                     }
                 }
             }
-            Event::SessionPing(ok) => {
-                if !self.mirroring && !self.files_session {
-                    return;
+            Event::SessionPing(answer) => {
+                self.session_ping(answer);
+                return;
+            }
+            Event::StreamReady(number, result) => {
+                self.stream_ready(number, result);
+                return;
+            }
+            Event::AppVideoEnded(number, left, why) => {
+                self.app_video_ended(number, left, &why);
+                return;
+            }
+            Event::Reconnect(attempt, step) => {
+                self.reconnect_step(attempt, step);
+                return;
+            }
+            Event::AppsListed(result) => {
+                self.apps_listed(result);
+                return;
+            }
+            Event::PicturePart(part) => {
+                // With a phone or app window open the full-size one comes through that.
+                if let Some(bytes) = self.picture_parts.add(&part).filter(|_| self.any_session().is_none()) {
+                    let _ = self.events_tx.send(Event::PhonePicture(bytes));
                 }
-                if ok {
-                    self.session_ping_misses = 0;
-                } else {
-                    self.session_ping_misses += 1;
-                    if self.session_ping_misses >= 2 {
-                        self.log("", "the phone stopped answering; ending the session");
-                        self.disconnect();
-                        self.fail("Lost the connection".into());
+                return;
+            }
+            Event::PictureReady(mime, bytes) => {
+                #[cfg(windows)]
+                if let Some(b) = self.ble.as_ref().filter(|_| self.linked) {
+                    b.send_picture(protocol::PictureParts::split(mime, &bytes));
+                    self.log("clipboard", &format!("sending a picture to the phone: {}", files::human_size(bytes.len() as u64)));
+                }
+                #[cfg(target_os = "linux")]
+                let _ = (mime, bytes);
+                return;
+            }
+            Event::PhonePicture(bytes) => {
+                if self.settings.sync_clipboard {
+                    match clipboard::decode_picture(&bytes) {
+                        Ok(p) => {
+                            self.clipboard.set_picture(p);
+                            self.log("clipboard", &format!("picture copied on the phone: {}", files::human_size(bytes.len() as u64)));
+                        }
+                        Err(e) => self.log("clipboard", &format!("couldn't read a picture from the phone: {e:#}")),
                     }
                 }
                 return;
             }
+            Event::PastePicture(view) => {
+                self.paste_picture(view);
+                return;
+            }
+            Event::PicturePasted(view, result) => {
+                self.picture_pasted(view, result);
+                return;
+            }
+            Event::Preview(path, picture) => {
+                self.preview_ready(path, picture);
+                return;
+            }
+            Event::SharedWaiting => {
+                self.collect_shared();
+                return;
+            }
+            Event::SharedDone(result) => {
+                self.shared_done(result);
+                return;
+            }
+            Event::DownloadFolder(folder) => {
+                self.settings.download_dir = folder.to_string_lossy().into_owned();
+                self.settings.save();
+            }
+            Event::ToastOpen(id) => self.open_on_phone(id),
             Event::OpenFiles => {
                 self.open_files();
                 return;
             }
             Event::PcSleeping => {
                 self.pc_asleep = true;
+                self.close_app_windows("this PC is going to sleep");
                 if let Some(mut b) = self.ble.take() {
                     b.stop();
                     self.log("bluetooth", "PC going to sleep: letting go of the phone until it wakes");
@@ -1585,50 +1435,47 @@ impl App {
                 return;
             }
             Event::FileDone(result) => {
-                self.end_transfer(match &result { Ok(m) => m.clone(), Err(e) => format!("Failed: {e}") });
+                self.end_transfer(match &result { Ok(m) => m.clone(), Err(e) if e == "Cancelled" => e.clone(), Err(e) => format!("Failed: {}", friendly(e)) });
                 match result {
                     Ok(msg) => {
                         self.log("files", &msg);
-                        self.files_window.set_status(msg.clone().into());
+                        self.phone_window.global::<FilesState>().set_status(msg.clone().into());
                         // The files window or the phone window's bar shows it
                         // already; a toast only when neither is open.
-                        if !self.files_window.window().is_visible() && self.mirror_window.is_none() {
+                        if !self.page_open(1) && self.main_view().is_none() {
                             notify::show("Bridge", "File transfer", &msg);
                         }
-                        // A drop went into the phone's Download folder; if that's
-                        // what's on screen, show it.
-                        if self.files_path.ends_with("/Download") {
+                        // It may have gone into the folder that's on screen: show it.
+                        // (Not while something is ticked: that would clear it.)
+                        if self.page_open(1) && self.files_picked.is_empty() && self.files_results.is_none() && msg.contains("saved to") | msg.starts_with("Sent ") {
                             let p = self.files_path.clone();
                             self.list_files(&p);
                         }
                     }
+                    Err(e) if e == "Cancelled" => self.phone_window.global::<FilesState>().set_status("Cancelled".into()),
                     Err(e) => {
                         self.log("files", &format!("transfer failed: {e}"));
-                        self.files_window.set_status(friendly(&e).into());
+                        self.phone_window.global::<FilesState>().set_status(friendly(&e).into());
                         notify::show("Bridge", "File transfer failed", &e);
                     }
                 }
                 return;
             }
             Event::UsbProgress(text) => {
-                self.settings_window.global::<SettingsState>().set_usb_status(text.into());
+                self.set_usb_status(&text);
             }
             Event::UsbDone(result) => {
                 self.usb_busy = false;
                 match result {
                     Ok(creds) => {
                         self.adopt(creds, "over USB");
-                        let note = if self.settings.keep_ready {
-                            "Set up, and the helper is running. Unplug and click Mirror phone."
-                        } else {
-                            "Set up. Unplug and click Mirror phone. After each session the phone locks down again; turn on \"Keep the phone ready\" to skip that."
-                        };
-                        self.settings_window.global::<SettingsState>().set_usb_status(note.into());
-                        notify::show("Bridge", "Phone set up", note);
+                        self.set_usb_status("");
+                        self.setup_window.global::<SettingsState>().set_usb_done(true);
+                        notify::show("Bridge", "Your phone is set up", "Unplug it whenever you like.");
                     }
                     Err(e) => {
                         self.log("usb", &e);
-                        self.settings_window.global::<SettingsState>().set_usb_status(e.clone().into());
+                        self.set_usb_status(&e);
                         self.error = Some(("USB setup didn't finish".into(), e, true));
                     }
                 }
@@ -1643,10 +1490,12 @@ impl App {
                 self.phone_status = fields.clone();
                 self.phone_tunnel_on = fields.get("tunnel").map(|v| v == "1").unwrap_or(false);
                 self.phone_paused = fields.get("paused").map(|v| v == "1").unwrap_or(false);
+                let ready = fields.get("ready").map(|v| (v == "1") as i32).unwrap_or(-1);
+                self.phone_ready.store(ready, std::sync::atomic::Ordering::SeqCst);
                 if let Some(c) = fields.get("codes") {
                     self.codes.sharing = c == "1";
                 }
-                if self.connecting && !self.phone_tunnel_on {
+                if (self.connecting || self.reconnecting) && !self.phone_tunnel_on {
                     // Bluetooth came up after Mirror was clicked: now we can see
                     // the tunnel is off, and switch it on.
                     self.wake_phone_tunnel();
@@ -1655,53 +1504,24 @@ impl App {
                     let at = fields.get("keepAt").and_then(|v| v.parse::<i64>().ok()).unwrap_or(0);
                     self.reconcile_keep_ready(keep == "1", at);
                 }
+                // Another wallpaper than the one shown here. Its helper reads it, so
+                // not while that isn't running; and not over and over.
+                if fields.get("wall").is_some_and(|w| *w != self.picture.id)
+                    && fields.get("daemon").map(String::as_str) == Some("1")
+                    && self.wallpaper_asked.map_or(true, |t| t.elapsed() > Duration::from_secs(45))
+                {
+                    self.wallpaper_asked = Some(Instant::now());
+                    if let Some(b) = &self.ble {
+                        let _ = b.send_command("wallpaper");
+                    }
+                }
                 self.on_phone_status_extra();
                 self.refresh_maintenance();
             }
             Event::UpdateChecked(c) => self.on_update_checked(c),
             Event::UpdateState(s) => self.on_update_state(s),
             Event::UpdateLaunched(r) => self.on_update_launched(r),
-            Event::Connected(attempt, result) => {
-                if attempt != self.attempt.load(std::sync::atomic::Ordering::SeqCst) {
-                    // Cancelled while connecting. If it got through anyway and
-                    // nothing newer wants the helper, undo it.
-                    if result.is_ok() && !self.connecting && !self.mirroring {
-                        self.log("phone", "a cancelled connect had started the helper; stopping it");
-                        if let Some(b) = &self.ble { let _ = b.send_command("session over"); }
-                    }
-                    return;
-                }
-                match result {
-                    Ok(reply) => {
-                        self.log("phone", &reply);
-                        if self.connect_for_files {
-                            self.files_session = true;
-                            self.connecting = false;
-                            self.window.global::<AppState>().set_busy(false);
-                            let p = self.files_path.clone();
-                            self.list_files(&p);
-                            self.refresh();
-                            return;
-                        }
-                        if let Err(e) = self.open_session() {
-                            self.log("", &format!("couldn't start mirroring: {e:#}"));
-                            // Still "connecting" here, so disconnect() tells the phone
-                            // the session is over and the helper it started can stop.
-                            self.disconnect();
-                            self.fail(format!("{e:#}"));
-                            return;
-                        }
-                        self.mirroring = true;
-                        self.connecting = false;
-                        self.window.global::<AppState>().set_busy(false);
-                    }
-                    Err(e) => {
-                        self.log("", &format!("couldn't connect: {e}"));
-                        self.fail(e);
-                        return;
-                    }
-                }
-            }
+            Event::Connected(attempt, result) => self.connected(attempt, result),
         }
         self.refresh();
     }
@@ -1720,33 +1540,39 @@ impl App {
     }
 }
 
-/// Sends a dropped file to the phone's Download folder, on its own thread,
-/// one transfer at a time. Used by the mirror window and the files window.
-fn start_push(secret: String, tx: mpsc::Sender<Event>, lock: std::sync::Arc<std::sync::Mutex<()>>, path: std::path::PathBuf) {
-    if path.is_dir() {
-        let _ = tx.send(Event::FileDone(Err(format!("{} is a folder; drop files, not folders", path.display()))));
-        return;
-    }
+/// Sends dropped files or folders into `dir` on the phone (empty: Download), on
+/// its own thread, one transfer at a time.
+fn start_push(secret: String, tx: mpsc::Sender<Event>, lock: std::sync::Arc<std::sync::Mutex<()>>, paths: Vec<std::path::PathBuf>, dir: String) {
+    let job = files::new_job();
     std::thread::spawn(move || {
         let _guard = lock.lock();
-        let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-        let ptx = tx.clone();
-        let result = files::push(&secret, &path, |done, total| {
-            let frac = if total > 0 { done as f32 / total as f32 } else { 1.0 };
-            let _ = ptx.send(Event::FileProgress(format!("Sending {name} · {} of {}", files::human_size(done), files::human_size(total)), frac));
+        let result = files::send_all(&secret, job, &paths, &dir, &mut |label, done, total| {
+            let _ = tx.send(phone_windows::progress(&format!("Sending {label}"), done, total));
         });
-        let _ = tx.send(Event::FileDone(result.map(|r| format!("{name}: {r}")).map_err(|e| format!("{name}: {e:#}"))));
+        let _ = tx.send(Event::FileDone(result.map_err(|e| format!("{e:#}"))));
     });
 }
 
-/// Files dragged from Explorer onto a window go to the phone. Slint has no
-/// drop event of its own; winit does.
+/// Files dropped together arrive one event at a time: wait a moment for the
+/// rest, so they're sent, and counted, as one lot.
+fn gather(bucket: &Rc<RefCell<Vec<std::path::PathBuf>>>, path: std::path::PathBuf, send: impl FnOnce(Vec<std::path::PathBuf>) + 'static) {
+    bucket.borrow_mut().push(path);
+    if bucket.borrow().len() == 1 {
+        let bucket = bucket.clone();
+        Timer::single_shot(Duration::from_millis(150), move || send(bucket.take()));
+    }
+}
+
+/// Files dragged from the file manager onto a phone window go to the phone's
+/// Download folder. Slint has no drop event of its own; winit does.
 fn accept_drops(window: &slint::Window, secret: String, tx: mpsc::Sender<Event>, lock: std::sync::Arc<std::sync::Mutex<()>>) {
     use slint::winit_030::{winit::event::WindowEvent, EventResult, WinitWindowAccessor};
+    let bucket = Rc::new(RefCell::new(Vec::new()));
     window.on_winit_window_event(move |_, event| {
         if let WindowEvent::DroppedFile(path) = event {
             crate::log!("files", "dropped {}", path.display());
-            start_push(secret.clone(), tx.clone(), lock.clone(), path.clone());
+            let (secret, tx, lock) = (secret.clone(), tx.clone(), lock.clone());
+            gather(&bucket, path.clone(), move |paths| start_push(secret, tx, lock, paths, String::new()));
         }
         EventResult::Propagate
     });
@@ -1756,13 +1582,13 @@ fn accept_drops(window: &slint::Window, secret: String, tx: mpsc::Sender<Event>,
 /// The raw text always goes to the log first.
 fn friendly(raw: &str) -> String {
     const RULES: &[(&str, &str)] = &[
-        ("wireless debugging port not found", "Your phone needs Wi-Fi to restart its helper. Connect it to Wi-Fi, or plug it in and use Set up over USB."),
-        ("daemon did not answer", "Your phone's helper didn't start. Plug the phone in and use Set up over USB."),
-        ("WRITE_SECURE_SETTINGS", "This phone hasn't been set up yet. Plug it in and use Set up over USB."),
-        ("unauthorized", "The pairing doesn't match this phone any more. Pair again with Set up over USB."),
+        ("wireless debugging port not found", "Your phone needs Wi-Fi to restart its helper. Connect it to Wi-Fi, or plug it in and use Set Up Over USB."),
+        ("daemon did not answer", "Your phone's helper didn't start. Plug the phone in and use Set Up Over USB."),
+        ("WRITE_SECURE_SETTINGS", "This phone hasn't been set up yet. Plug it in and use Set Up Over USB."),
+        ("unauthorized", "The pairing doesn't match this phone any more. Pair again with Set Up Over USB."),
         ("scrcpy jar not found", "Your phone couldn't start screen sharing. Update the Bridge app on your phone, then try again."),
         ("scrcpy-server did not start", "Your phone couldn't start screen sharing. Update the Bridge app on your phone, then try again."),
-        ("restart failed", "Mirroring stopped because the connection dropped. Click Mirror phone to start again."),
+        ("restart failed", "Mirroring stopped because the connection dropped. Click Mirror Phone to start again."),
         ("tunnel dropped", "Lost the connection to your phone."),
         ("Lost the connection", "Lost the connection to your phone."),
         ("didn't start its tunnel", "Your phone didn't respond over Bluetooth. Open Bridge on the phone, or switch it to Anywhere."),
@@ -1772,6 +1598,8 @@ fn friendly(raw: &str) -> String {
         ("not a folder in shared storage", "That folder can't be opened. Android keeps some folders private to their apps."),
         ("can't read", "That folder can't be opened. Android keeps some folders private to their apps."),
         ("stopped sending at", "The download was interrupted. Try again."),
+        ("update Bridge on the phone first", "Update the Bridge app on your phone first; this needs version 0.4.0 or later."),
+        ("out of space", "Your phone is out of space."),
     ];
     RULES.iter().find(|(k, _)| raw.contains(k)).map(|(_, v)| v.to_string()).unwrap_or_else(|| raw.to_string())
 }
@@ -1818,35 +1646,22 @@ fn main() {
     }
     crate::log!("", "Bridge {VERSION} starting");
 
-    let window = MainWindow::new().expect("window");
+    panel::choose_backend();
+    let window = PanelWindow::new().expect("panel");
     let settings_window = SettingsWindow::new().expect("settings window");
-    let files_window = FilesWindow::new().expect("files window");
-    let codes_window = CodesWindow::new().expect("codes window");
-    let app = Rc::new(RefCell::new(App::new(window.clone_strong(), settings_window.clone_strong(), files_window.clone_strong(), codes_window.clone_strong())));
+    let setup_window = SetupWindow::new().expect("setup window");
+    let about_window = AboutWindow::new().expect("about window");
+    let phone_window = PhoneWindow::new().expect("phone window");
+    let app = Rc::new(RefCell::new(App::new(window.clone_strong(), settings_window.clone_strong(), setup_window.clone_strong(), about_window.clone_strong(), phone_window.clone_strong())));
 
-    let tray = tray::Tray::new();
+    panel::wire(&app);
+    let _tray = tray::Tray::new();
 
-    // Main window callbacks.
+    // The panel's callbacks.
     {
         let ui = window.global::<AppState>();
         let a = app.clone();
-        ui.on_primary(move || {
-            let mut app = a.borrow_mut();
-            let busy = app.window.global::<AppState>().get_busy();
-            if app.mirroring || busy {
-                app.disconnect();
-            } else if matches!(app.error, Some((_, _, true))) {
-                app.set_up_over_usb();
-            } else if let (Some((_, address)), false) = (app.paired_in_windows.clone(), app.linked) {
-                app.log("bluetooth", "unpairing the phone in Windows");
-                ble::Ble::unpair_device(address, app.events_tx.clone());
-            } else if !app.creds.is_paired() {
-                app.set_up_over_usb();
-            } else {
-                app.connect();
-            }
-        });
-        let a = app.clone();
+        ui.on_primary(move || a.borrow_mut().primary());
         // Refresh. Linked: the phone resends everything (status, battery,
         // mode, Now Playing and its cover). Not linked: any half-made
         // connection is dropped and the search starts over. The icon spins.
@@ -1866,15 +1681,15 @@ fn main() {
             });
         });
         let a = app.clone();
-        ui.on_pause_phone(move || a.borrow_mut().pause_phone());
+        ui.on_set_anywhere(move |on| a.borrow_mut().set_anywhere(on));
         let a = app.clone();
-        ui.on_toggle_phone_tunnel(move || a.borrow_mut().toggle_phone_tunnel());
+        ui.on_toggle_pause(move || a.borrow_mut().toggle_pause());
         let a = app.clone();
-        ui.on_set_up_over_usb(move || a.borrow_mut().set_up_over_usb());
-        let a = app.clone();
-        ui.on_open_files(move || a.borrow_mut().open_files());
-        let a = app.clone();
-        ui.on_open_codes(move || a.borrow_mut().open_codes());
+        ui.on_open_phone(move |section| {
+            let mut app = a.borrow_mut();
+            app.close_panel();
+            app.open_section(section);
+        });
         let a = app.clone();
         ui.on_copy_code(move || {
             let mut app = a.borrow_mut();
@@ -1882,8 +1697,6 @@ fn main() {
                 app.copy_code(&code);
             }
         });
-        let a = app.clone();
-        ui.on_pair_from_clipboard(move || a.borrow_mut().pair_from_clipboard());
         let a = app.clone();
         ui.on_media(move |cmd| {
             let app = a.borrow();
@@ -1937,34 +1750,35 @@ fn main() {
                 app.show_media();
             }
         });
-        let sw = settings_window.as_weak();
-        ui.on_open_settings(move || { if let Some(w) = sw.upgrade() { let _ = w.show(); } });
-        // The update rows open Settings on Updates; "N more" opens it on Phone.
-        let sw = settings_window.as_weak();
-        ui.on_open_settings_tab(move |tab| {
-            if let Some(w) = sw.upgrade() {
-                w.global::<SettingsState>().set_tab(tab);
-                let _ = w.show();
-            }
-        });
+        // The phone's media volume, in its own steps (25 on a Pixel).
         let a = app.clone();
-        ui.on_attention_fix(move || {
+        ui.on_set_volume(move |level| {
             let mut app = a.borrow_mut();
-            let action = app.window.global::<AppState>().get_attention_action().to_string();
-            match action.as_str() {
-                "usb" => app.set_up_over_usb(),
-                "renew" => app.renew_phone_key(),
-                _ => {}
+            let Some(max) = app.media.get("volmax").and_then(|v| v.parse::<f32>().ok()) else { return };
+            let step = (level * max).round().to_string();
+            if app.media.get("vol") == Some(&step) {
+                return;
             }
-        });
-        ui.on_open_log_folder(move || {
-            open_on_desktop(store::data_dir());
+            if let Some(b) = &app.ble {
+                let _ = b.send_command(&format!("media volume {step}"));
+            }
+            app.volume_moved = Some(Instant::now());
+            app.media.insert("vol".into(), step);
+            app.show_media();
         });
         let a = app.clone();
-        ui.on_quit(move || {
-            a.borrow_mut().disconnect();
-            let _ = slint::quit_event_loop();
-        });
+        ui.on_open_settings(move || a.borrow_mut().open_settings(None));
+        // The update rows open Settings on General; "2 more" opens it on Phone.
+        let a = app.clone();
+        ui.on_open_settings_tab(move |tab| a.borrow_mut().open_settings(Some(tab)));
+        let a = app.clone();
+        ui.on_note_fix(move || a.borrow_mut().renew_phone_key());
+        let a = app.clone();
+        ui.on_quit(move || a.borrow_mut().quit());
+        for ui in [ui, settings_window.global::<AppState>(), setup_window.global::<AppState>(), about_window.global::<AppState>()] {
+            ui.set_version(updater::version_label().into());
+            ui.on_open_link(|url| open_on_desktop(url.as_str()));
+        }
     }
 
     // Settings window callbacks.
@@ -1978,32 +1792,15 @@ fn main() {
             let text = format!("{} {}", app.creds.ticket, app.creds.secret);
             app.clipboard.set(&text);
         });
-        let sw = settings_window.as_weak();
-        st.on_paste_ticket(move || {
-            if let Some(w) = sw.upgrade() {
-                let text = arboard::Clipboard::new().ok().and_then(|mut c| c.get_text().ok()).unwrap_or_default();
-                let st = w.global::<SettingsState>();
-                st.set_pasted(text.trim().into());
-                st.set_pasted_status(if store::Credentials::parse(text.trim()).is_some() { "Looks right".into() } else { "Should be two words: endpoint… and the secret".into() });
-            }
-        });
+        for st in [&st, &setup_window.global::<SettingsState>()] {
+            let a = app.clone();
+            st.on_paste_ticket(move || a.borrow_mut().pair_from_clipboard());
+            let a = app.clone();
+            st.on_set_up_over_usb(move || a.borrow_mut().set_up_over_usb());
+        }
         let a = app.clone();
-        let sw = settings_window.as_weak();
-        st.on_apply_pasted(move || {
-            let Some(w) = sw.upgrade() else { return };
-            let text = w.global::<SettingsState>().get_pasted().to_string();
-            match store::Credentials::parse(&text) {
-                Some(creds) => {
-                    if a.borrow_mut().adopt(creds, "from the pasted ticket") {
-                        w.global::<SettingsState>().set_pasted("".into());
-                        w.global::<SettingsState>().set_pasted_status("Paired".into());
-                    }
-                }
-                None => w.global::<SettingsState>().set_pasted_status("Should be two words: endpoint… and the secret".into()),
-            }
-        });
-        let a = app.clone();
-        st.on_set_up_over_usb(move || a.borrow_mut().set_up_over_usb());
+        st.on_open_setup(move || a.borrow_mut().open_setup());
+        st.on_open_log(|| open_on_desktop(store::data_dir().join("Bridge.log")));
         let a = app.clone();
         st.on_unpair(move || a.borrow_mut().unpair());
         // Updates and the phone's health (maintenance.rs).
@@ -2024,7 +1821,7 @@ fn main() {
         st.on_health_action(move |action| {
             let mut app = a.borrow_mut();
             match action.as_str() {
-                "usb" => app.set_up_over_usb(),
+                "usb" => app.open_setup(),
                 "renew" => app.renew_phone_key(),
                 _ => {}
             }
@@ -2036,34 +1833,36 @@ fn main() {
         });
     }
 
-    // Codes window callbacks. Closing it just hides it.
+    // The phone window's codes.
     {
         let a = app.clone();
-        codes_window.on_copy(move |code| a.borrow_mut().copy_code(&code));
+        let codes = phone_window.global::<CodesState>();
+        codes.on_copy(move |code| a.borrow_mut().copy_code(&code));
         let a = app.clone();
-        codes_window.on_retry(move || {
+        codes.on_retry(move || {
             let mut app = a.borrow_mut();
             app.request_codes();
             app.codes.render();
         });
         let a = app.clone();
-        codes_window.on_search_changed(move |t| {
+        codes.on_search_changed(move |t| {
             let mut app = a.borrow_mut();
             app.codes.search = t.to_string();
             app.codes.render();
         });
     }
 
-    // Files window callbacks. Closing it just hides it.
+    // Its files.
     {
         let a = app.clone();
-        files_window.on_open(move |i| a.borrow_mut().files_open(i as usize));
+        let files = phone_window.global::<FilesState>();
+        files.on_open(move |i| a.borrow_mut().files_open(i as usize));
         let a = app.clone();
-        files_window.on_up(move || a.borrow_mut().files_up());
+        files.on_up(move || a.borrow_mut().files_up());
         let a = app.clone();
-        files_window.on_crumb(move |i| a.borrow_mut().files_crumb(i as usize));
+        files.on_crumb(move |i| a.borrow_mut().files_crumb(i as usize));
         let a = app.clone();
-        files_window.on_filter_changed(move |t| {
+        files.on_filter_changed(move |t| {
             let mut app = a.borrow_mut();
             app.files_filter = t.to_string();
             if app.files_filter.trim().is_empty() {
@@ -2075,77 +1874,95 @@ fn main() {
             }
         });
         let a = app.clone();
-        files_window.on_search(move || a.borrow_mut().search_files());
+        files.on_search(move || a.borrow_mut().search_files());
         let a = app.clone();
-        files_window.on_scope_changed(move |_| {
+        files.on_scope_changed(move |_| {
             let mut app = a.borrow_mut();
             app.files_results = None;
             app.search_files();
         });
         let a = app.clone();
-        files_window.on_sort_changed(move || {
+        files.on_sort_changed(move || {
             let mut app = a.borrow_mut();
-            app.settings.files_sort = app.files_window.get_sort_key();
-            app.settings.files_sort_desc = app.files_window.get_sort_desc();
-            app.settings.files_folders_first = app.files_window.get_folders_first();
+            app.settings.files_sort = app.phone_window.global::<FilesState>().get_sort_key();
+            app.settings.files_sort_desc = app.phone_window.global::<FilesState>().get_sort_desc();
+            app.settings.files_folders_first = app.phone_window.global::<FilesState>().get_folders_first();
             app.settings.save();
             app.render_files();
         });
         let a = app.clone();
-        files_window.on_refresh(move || {
+        files.on_refresh(move || {
             let mut app = a.borrow_mut();
             let p = app.files_path.clone();
             app.list_files(&p);
         });
-        files_window.on_open_downloads(|| {
-            open_on_desktop(files::downloads_dir());
+        let a = app.clone();
+        files.on_open_downloads(move || open_on_desktop(a.borrow().download_dir()));
+        let a = app.clone();
+        files.on_choose_folder(move || {
+            let (tx, now) = { let app = a.borrow(); (app.events_tx.clone(), app.download_dir()) };
+            // On a thread: the dialog would hold up the notifications and the video.
+            std::thread::spawn(move || {
+                if let Some(folder) = rfd::FileDialog::new().set_title("Save files from your phone to").set_directory(now).pick_folder() {
+                    let _ = tx.send(Event::DownloadFolder(folder));
+                }
+            });
         });
+        files.on_cancel_transfer(crate::files::cancel_all);
+        let a = app.clone();
+        files.on_pick(move |i| a.borrow_mut().files_pick(i as usize));
+        let a = app.clone();
+        files.on_pick_all(move |all| a.borrow_mut().files_pick_all(all));
+        let a = app.clone();
+        files.on_fetch_picked(move || a.borrow_mut().files_fetch_picked());
         // Drops need the secret at drop time (it changes on re-pairing), so
         // read it from the app then rather than capturing it now.
         let a = app.clone();
         {
             use slint::winit_030::{winit::event::WindowEvent, EventResult, WinitWindowAccessor};
-            files_window.window().on_winit_window_event(move |_, event| {
-                if let WindowEvent::DroppedFile(path) = event {
-                    if let Ok(app) = a.try_borrow() {
+            let bucket = Rc::new(RefCell::new(Vec::new()));
+            phone_window.window().on_winit_window_event(move |_, event| {
+                let Ok(app) = a.try_borrow() else { return EventResult::Propagate };
+                let ui = app.phone_window.global::<FilesState>();
+                match event {
+                    WindowEvent::HoveredFile(_) => ui.set_dropping(true),
+                    WindowEvent::HoveredFileCancelled => ui.set_dropping(false),
+                    WindowEvent::DroppedFile(path) => {
+                        ui.set_dropping(false);
                         if app.mirroring || app.files_session {
-                            start_push(app.creds.secret.clone(), app.events_tx.clone(), app.transfer_lock.clone(), path.clone());
+                            let (secret, tx, lock, dir) = (app.creds.secret.clone(), app.events_tx.clone(), app.transfer_lock.clone(), app.files_path.clone());
+                            gather(&bucket, path.clone(), move |paths| start_push(secret, tx, lock, paths, dir));
                         } else {
-                            app.files_window.set_status("Not connected yet: wait for the folder to load, then drop again.".into());
+                            ui.set_status("Not connected yet. Wait for the folder to load, then drop again.".into());
                         }
                     }
+                    _ => {}
                 }
                 EventResult::Propagate
             });
         }
-        // Closing it ends a files-only session (tunnel and helper were up just
-        // for it); a mirroring session carries on.
-        let a = app.clone();
-        files_window.window().on_close_requested(move || {
-            if let Ok(mut app) = a.try_borrow_mut() {
-                if app.files_session && !app.mirroring {
-                    app.log("files", "files window closed; ending the files session");
-                    app.disconnect();
-                } else if app.connecting && app.connect_for_files {
-                    app.disconnect();
-                }
-            }
-            slint::CloseRequestResponse::HideWindow
-        });
     }
 
-    // Closing the window hides it; the tray brings it back.
+    // Its apps, and what goes for the whole window.
     {
-        let w = window.as_weak();
-        let mut told = false;
-        window.window().on_close_requested(move || {
-            if let Some(w) = w.upgrade() {
-                let _ = w.hide();
-            }
-            // Nothing on screen says Bridge is still there without a tray.
-            if !tray::available() && !told {
-                told = true;
-                notify::show("Bridge", "Bridge is still running", "Open it again from your apps to bring the window back.");
+        let apps = phone_window.global::<AppsState>();
+        let a = app.clone();
+        apps.on_open(move |package| a.borrow_mut().open_app(package.to_string()));
+        let a = app.clone();
+        apps.on_search_changed(move || a.borrow().render_apps());
+        let a = app.clone();
+        phone_window.global::<PhoneState>().on_section_changed(move |section| a.borrow_mut().open_section(section));
+        // Closing it ends a session that was up just for it; mirroring carries on.
+        let a = app.clone();
+        phone_window.window().on_close_requested(move || {
+            if let Ok(mut app) = a.try_borrow_mut() {
+                // Hidden here already, so that it doesn't count as a user of the connection.
+                let _ = app.phone_window.hide();
+                if app.connecting && app.connect_for_files {
+                    app.disconnect();
+                } else {
+                    app.end_if_unused();
+                }
             }
             slint::CloseRequestResponse::HideWindow
         });
@@ -2159,62 +1976,27 @@ fn main() {
         a.refresh();
     }
 
-    // Drain events, the clipboard and the tray on the UI thread.
+    // Drain events and the clipboard on the UI thread.
     let timer = Timer::default();
     {
         let a = app.clone();
-        let w = window.as_weak();
-        let sw = settings_window.as_weak();
         timer.start(TimerMode::Repeated, Duration::from_millis(250), move || {
             a.borrow_mut().poll();
-            // Minimise = to the tray, like close. Slint has no minimise
-            // callback, so watch the state: un-minimise (so a later show()
-            // brings a normal window back) and hide.
-            if let Some(w) = w.upgrade().filter(|_| tray::available()) {
-                if w.window().is_minimized() {
-                    w.window().set_minimized(false);
-                    let _ = w.hide();
-                }
-            }
-            if let Some(s) = sw.upgrade().filter(|_| tray::available()) {
-                if s.window().is_minimized() {
-                    s.window().set_minimized(false);
-                    let _ = s.hide();
-                }
-            }
-            while let Some(action) = tray.poll() {
-                match action {
-                    tray::TrayAction::Open => {
-                        if let Some(w) = w.upgrade() {
-                            let _ = w.show();
-                        }
-                    }
-                    tray::TrayAction::Settings => {
-                        if let Some(s) = sw.upgrade() {
-                            let _ = s.show();
-                        }
-                    }
-                    tray::TrayAction::Quit => {
-                        a.borrow_mut().disconnect();
-                        let _ = slint::quit_event_loop();
-                    }
-                }
-            }
+            a.borrow_mut().check_mirror_limit();
             // Someone launched Bridge again: show this one instead.
-            if let Some(ev) = &show_event {
-                if instance::show_requested(ev) {
-                    if let Some(w) = w.upgrade() {
-                        let _ = w.show();
-                    }
-                }
+            if show_event.as_ref().is_some_and(instance::show_requested) {
+                a.borrow_mut().open_from_launcher();
             }
         });
     }
 
     // Started at login (--tray): stay in the tray until clicked. The loop
     // must keep running with every window hidden, hence until_quit.
-    if !std::env::args().any(|a| a == "--tray") {
-        window.show().expect("window");
+    // --panel opens the panel right away (the build checks take its picture).
+    if std::env::args().any(|a| a == "--panel") {
+        app.borrow_mut().open_panel();
+    } else if !std::env::args().any(|a| a == "--tray") {
+        app.borrow_mut().open_from_launcher();
     }
     // Started by the previous version at the end of an update: tell it we're
     // up (it waits for this, and puts itself back if it never comes).

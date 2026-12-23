@@ -79,7 +79,8 @@ final class BridgeController: ObservableObject {
     /// Sync the clipboard both ways while a session is open.
     @Published var syncClipboard: Bool {
         didSet { UserDefaults.standard.set(syncClipboard, forKey: "syncClipboard")
-                 syncClipboard ? startClipboardWatch() : stopClipboardWatch() }
+                 syncClipboard ? startClipboardWatch() : stopClipboardWatch()
+                 if bluetoothLinked { bluetoothLink.wantPictures(syncClipboard) } }
     }
     /// Keep the clipboard synced even with no mirroring window.
     /// This only works while the phone's daemon is alive, so it implies "keep ready".
@@ -1102,7 +1103,7 @@ final class BridgeController: ObservableObject {
     /// it, in one message, so a quick copy-and-paste can't paste the old text.
     func pasteIntoPhone(_ window: SessionWindow) {
         guard let session = window.session else { return }
-        if syncClipboard, NSPasteboard.general.string(forType: .string) == nil,
+        if syncClipboard, ClipboardImages.isPicture(),
            let image = ClipboardImages.onPasteboard() {
             pasteImage(image, into: window)
             return
@@ -1132,15 +1133,18 @@ final class BridgeController: ObservableObject {
     }
     /// The Mac clipboard (its change count) whose picture the phone has now.
     private var imageOnPhone = -1
-    private lazy var clipboardImages = ClipboardImages { [weak self] data, png in
-        guard let self = self, self.syncClipboard else { return }
+    private lazy var clipboardImages = ClipboardImages { [weak self] data, png in self?.pictureCopied(data, png) }
+
+    /// A picture copied on the phone, through a session or over Bluetooth.
+    private func pictureCopied(_ data: Data, _ png: Bool) {
+        guard syncClipboard else { return }
         let pb = NSPasteboard.general
         pb.clearContents()
         pb.setData(data, forType: png ? .png : NSPasteboard.PasteboardType("public.jpeg"))
         if !png, let tiff = NSImage(data: data)?.tiffRepresentation { pb.setData(tiff, forType: .tiff) }   // for apps that don't take JPEG
-        self.lastChangeCount = pb.changeCount
-        self.imageOnPhone = pb.changeCount           // it's on the phone's clipboard already
-        self.appendLog("Picture copied on the phone: \(PhoneFiles.humanSize(UInt64(data.count)))")
+        lastChangeCount = pb.changeCount
+        imageOnPhone = pb.changeCount           // it's on the phone's clipboard already
+        appendLog("Picture copied on the phone: \(PhoneFiles.humanSize(UInt64(data.count)))")
     }
 
     // MARK: - One app in its own window
@@ -1656,6 +1660,7 @@ final class BridgeController: ObservableObject {
                 // Who we are, in our own words: the phone's Bluetooth name
                 // for a Mac is often just "Mac".
                 self.bluetoothLink.hello(name: Self.computerName)
+                self.bluetoothLink.wantPictures(self.syncClipboard)
             }
         }
         bluetoothLink.onRemoved = { [weak self] id in
@@ -1686,6 +1691,13 @@ final class BridgeController: ObservableObject {
                 }
             }
         }
+        bluetoothLink.onPicture = { [weak self] data, png in
+            Task { @MainActor in
+                // A window has its own, full-size channel.
+                guard let self = self, self.session == nil, self.appWindows.isEmpty else { return }
+                self.pictureCopied(data, png)
+            }
+        }
         bluetoothLink.onShared = { [weak self] _ in Task { @MainActor in self?.collectShared() } }
         bluetoothLink.onWallpaper = { text in
             Task { @MainActor in PhonePicture.shared.receive(text) }
@@ -1708,6 +1720,7 @@ final class BridgeController: ObservableObject {
                 let tunnel = fields["tunnel"] == "1"
                 self.phoneDaemonAlive = daemon
                 self.phoneTunnelOn = tunnel
+                self.phoneTakesPictures = fields["pics"] == "1"
                 self.phoneTunnelReady = fields["ready"].map { $0 == "1" }
                 if let paused = fields["paused"] { self.phonePausedForBanking = paused == "1" }
                 if let b = fields["battery"].flatMap(Int.init), b >= 0 { self.phoneBattery = b }
@@ -2105,6 +2118,13 @@ final class BridgeController: ObservableObject {
             let pb = NSPasteboard.general
             guard pb.changeCount != self.lastChangeCount else { return }
             self.lastChangeCount = pb.changeCount
+            if ClipboardImages.isPicture() {
+                self.lastSyncedText = nil           // the same text again would be news now
+                self.offerPicture()
+                return
+            }
+            // A copied file isn't its name.
+            guard !pb.canReadObject(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) else { return }
             guard let text = pb.string(forType: .string), text != self.lastSyncedText else { return }
             self.lastSyncedText = text
             if let session = self.session ?? self.appWindows.values.lazy.compactMap({ $0.session }).first {
@@ -2114,6 +2134,19 @@ final class BridgeController: ObservableObject {
             }
         }
     }
+
+    /// A picture was copied here. With a phone window open it goes when it's pasted
+    /// there (pasteImage), full size; otherwise now, small, over Bluetooth.
+    private func offerPicture() {
+        guard bluetoothLinked, phoneTakesPictures, session == nil, appWindows.isEmpty, let picture = ClipboardImages.onPasteboard() else { return }
+        let count = NSPasteboard.general.changeCount
+        Task {
+            guard let light = await background({ ClipboardImages.light(picture) }), NSPasteboard.general.changeCount == count else { return }
+            bluetoothLink.sendPicture(light.data, mime: light.mime)
+            appendLog("Sending a picture to the phone: \(PhoneFiles.humanSize(UInt64(light.data.count)))", source: "bluetooth")
+        }
+    }
+    private var phoneTakesPictures = false
 
     private func stopClipboardWatch() {
         clipboardTimer?.invalidate()

@@ -30,7 +30,9 @@ ln -s /Applications "$STAGE/Applications"
 cat > "$STAGE/First launch - read me.txt" <<'TXT'
 Drag Bridge onto Applications.
 
-Bridge isn't notarized by Apple, so the first time, right-click Bridge in
+Bridge isn't notarized by Apple, so macOS stops it the first time. Open it
+once, then go to System Settings > Privacy & Security, scroll down and click
+Open Anyway. On macOS 14 and older you can instead right-click Bridge in
 Applications and choose Open, then Open again. After that it opens normally.
 TXT
 hdiutil create -volname "Bridge $VERSION" -srcfolder "$STAGE" -ov -format UDZO -quiet "build/Bridge-$VERSION.dmg"

@@ -57,6 +57,8 @@ final class BluetoothLink: NSObject {
     private static let typeShared: UInt8 = 12
     /// The phone's wallpaper, answering `wallpaper` (LockPicture.kt).
     private static let typeWallpaper: UInt8 = 13
+    /// Part of a copied picture, both ways: "<picture> <part> <parts> <mime>\n<bytes>" (PictureParts.kt).
+    private static let typePicture: UInt8 = 14
 
     private var central: CBCentralManager?
     private var phone: CBPeripheral?
@@ -92,6 +94,13 @@ final class BluetoothLink: NSObject {
     var onCodes: ((String) -> Void)?
     /// Files shared to Bridge on the phone are waiting: "<count>\t<bytes>\t<first name>".
     var onShared: ((String) -> Void)?
+
+    /// A picture copied on the phone: its bytes, and whether it's a PNG (else JPEG).
+    var onPicture: ((Data, Bool) -> Void)?
+    /// The one coming in, by part, and the pieces of the one going out.
+    private var picture: (id: String, parts: [Data?]) = ("", [])
+    private var pieces: [Data] = []
+    private var picturesStarted = Date()
 
     /// The phone's wallpaper, see PhonePicture.
     var onWallpaper: ((String) -> Void)?
@@ -213,6 +222,57 @@ final class BluetoothLink: NSObject {
     /// to *write* the clipboard in the background, so this needs no daemon.
     func sendClipboard(_ text: String) {
         send(type: Self.typeClipboard, text: text)
+    }
+
+    /// Whether pictures copied on the phone should come here.
+    func wantPictures(_ on: Bool) {
+        send(type: Self.typeCommand, text: "pictures \(on ? "on" : "off")")
+    }
+
+    /// A copied picture for the phone. It goes in small pieces, without waiting
+    /// for each to be confirmed (much faster), and only as fast as the radio takes
+    /// them, so anything else can go in between.
+    func sendPicture(_ data: Data, mime: String) {
+        guard isLinked, let phone = phone else { return }
+        let id = String(UInt32.random(in: 0...UInt32.max), radix: 36), size = 6000
+        let count = (data.count + size - 1) / size
+        let room = max(20, phone.maximumWriteValueLength(for: .withoutResponse) - 2)
+        pieces = (0..<count).flatMap { i -> [Data] in
+            let part = data.dropFirst(i * size).prefix(size)
+            let bytes = Array("\(id) \(i) \(count) \(mime)\n".utf8) + part
+            return stride(from: 0, to: bytes.count, by: room).map { at in
+                let end = min(at + room, bytes.count)
+                return Data([Self.typePicture, end < bytes.count ? 1 : 0] + bytes[at..<end])
+            }
+        }
+        picturesStarted = Date()
+        sendPieces()
+    }
+
+    private func sendPieces() {
+        guard let phone = phone, let rx = rx, isLinked else { pieces = []; return }
+        var sent = 0
+        while sent < pieces.count, phone.canSendWriteWithoutResponse {
+            phone.writeValue(pieces[sent], for: rx, type: .withoutResponse)
+            sent += 1
+        }
+        pieces.removeFirst(sent)        // the rest when the radio is ready again
+        if sent > 0, pieces.isEmpty {
+            log(String(format: "Bluetooth: picture sent in %.1f s", Date().timeIntervalSince(picturesStarted)))
+        }
+    }
+
+    private func receivePicturePart(_ message: [UInt8]) {
+        guard let line = message.prefix(100).firstIndex(of: 10) else { return }
+        let head = String(decoding: message[..<line], as: UTF8.self).split(separator: " ").map(String.init)
+        guard head.count == 4, let part = Int(head[1]), let count = Int(head[2]), (1...200).contains(count),
+              (0..<count).contains(part) else { return }
+        if picture.id != head[0] || picture.parts.count != count { picture = (head[0], Array(repeating: nil, count: count)) }
+        picture.parts[part] = Data(message[(line + 1)...])
+        guard !picture.parts.contains(where: { $0 == nil }) else { return }
+        let whole = picture.parts.reduce(into: Data()) { $0.append($1!) }
+        picture = ("", [])
+        onPicture?(whole, head[3] == "image/png")
     }
 
     /// Asks the phone to switch its internet tunnel on or off. This is what lets
@@ -369,8 +429,13 @@ final class BluetoothLink: NSObject {
         let more = data[data.startIndex + 1] == 1
         inbox.append(contentsOf: data.dropFirst(2))
         guard !more else { return }
-        let text = String(decoding: inbox, as: UTF8.self)
+        let message = inbox
         inbox.removeAll(keepingCapacity: true)
+        if type == Self.typePicture {
+            if verified { receivePicturePart(message) }
+            return
+        }
+        let text = String(decoding: message, as: UTF8.self)
         if type == Self.typeAuth {
             handshake(text)
             return
@@ -415,6 +480,8 @@ final class BluetoothLink: NSObject {
 }
 
 extension BluetoothLink: CBCentralManagerDelegate, CBPeripheralDelegate {
+
+    func peripheralIsReady(toSendWriteWithoutResponse peripheral: CBPeripheral) { sendPieces() }
 
     func centralManagerDidUpdateState(_ manager: CBCentralManager) {
         switch manager.state {

@@ -6,6 +6,8 @@ import android.content.ContentProvider
 import android.content.ContentValues
 import android.content.Context
 import android.database.MatrixCursor
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
 import android.net.Uri
 import android.os.ParcelFileDescriptor
 import android.provider.OpenableColumns
@@ -51,9 +53,20 @@ object ClipImage {
 
     /** A picture that came over Bluetooth. Returns what went wrong, or null. Blocking. */
     fun put(ctx: Context, mime: String, bytes: ByteArray): String? {
-        val ext = when (mime) { "image/png" -> "png"; "image/jpeg" -> "jpg"; else -> return "not a picture" }
-        return copy(ctx, newFile(ctx, ext).apply { writeBytes(bytes) })
+        if (mime == "image/png" || mime == "image/jpeg") {
+            return copy(ctx, newFile(ctx, if (mime == "image/png") "png" else "jpg").apply { writeBytes(bytes) })
+        }
+        // HEIC: half the size for the trip, but not every app can paste it.
+        val picture = BitmapFactory.decodeByteArray(bytes, 0, bytes.size) ?: return "this phone can't read it ($mime)"
+        val see = picture.hasAlpha()
+        val file = newFile(ctx, if (see) "png" else "jpg")
+        file.outputStream().use { picture.compress(if (see) Bitmap.CompressFormat.PNG else Bitmap.CompressFormat.JPEG, 92, it) }
+        return copy(ctx, file)
     }
+
+    /** What was put last, for passing on. */
+    fun last(ctx: Context): Pair<String, ByteArray>? = dir(ctx).listFiles()?.maxByOrNull { it.lastModified() }
+        ?.let { (if (it.extension == "png") "image/png" else "image/jpeg") to it.readBytes() }
 
     private fun newFile(ctx: Context, ext: String) = File(dir(ctx), Pairing.nonce().take(16) + "." + ext)
 

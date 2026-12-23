@@ -592,6 +592,12 @@ class BleLink(private val context: Context) {
         }
     }
 
+    private fun packetSize(device: BluetoothDevice, mtu: Int) {
+        val payload = (mtu - 3).coerceIn(MIN_PAYLOAD, MAX_PAYLOAD)
+        mtus[device] = payload
+        peers[device]?.mtuPayload = payload
+    }
+
     // MARK: - Connection parameters
 
     /** One client handle per pinned (Mac) link, so two Macs, or a Mac plus a PC, each keep theirs. */
@@ -650,7 +656,16 @@ class BleLink(private val context: Context) {
             override fun onConnectionStateChange(gatt: BluetoothGatt, status: Int, newState: Int) {
                 if (newState == BluetoothProfile.STATE_CONNECTED) {
                     gatt.requestConnectionPriority(BluetoothGatt.CONNECTION_PRIORITY_BALANCED)
+                    // How much fits in one packet. The computer settles that once,
+                    // when it connects; when this app restarts under a connection
+                    // that stays up (every update), the new one never hears of it
+                    // and sent everything 18 bytes at a time. Asking gets the answer.
+                    gatt.requestMtu(517)
                 }
+            }
+
+            override fun onMtuChanged(gatt: BluetoothGatt, mtu: Int, status: Int) {
+                if (status == BluetoothGatt.GATT_SUCCESS) packetSize(device, mtu)
             }
         }, BluetoothDevice.TRANSPORT_LE)
     }
@@ -798,9 +813,7 @@ class BleLink(private val context: Context) {
             }
 
             override fun onMtuChanged(device: BluetoothDevice, mtu: Int) {
-                val payload = (mtu - 3).coerceIn(MIN_PAYLOAD, MAX_PAYLOAD)
-                mtus[device] = payload
-                peers[device]?.mtuPayload = payload
+                packetSize(device, mtu)
             }
         })
 
@@ -975,7 +988,9 @@ class BleLink(private val context: Context) {
             Thread({
                 val problem = ClipImage.put(context, mime, bytes)
                 TunnelState.log(if (problem == null) "Picture from the ${peer.label} over Bluetooth" else "Picture from the ${peer.label}: $problem")
-                if (problem == null) sendPicture(mime, bytes, from = peer)
+                if (problem == null && peers.values.any { it !== peer && it.verified && it.wantsPictures }) {
+                    ClipImage.last(context)?.let { (m, b) -> PictureWatcher.smaller(m, b) }?.let { (m, b) -> sendPicture(m, b, from = peer) }
+                }
             }, "picture").start()
             return
         }

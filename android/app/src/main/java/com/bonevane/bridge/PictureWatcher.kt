@@ -52,20 +52,20 @@ class PictureWatcher(private val ble: () -> BleLink?) {
     }
 
     companion object {
-        /** As it is when it's light already; else as a JPEG that is. */
+        /** As it is when it's light already; else as a WebP that is (a good quarter smaller than a JPEG). */
         fun smaller(mime: String, bytes: ByteArray): Pair<String, ByteArray>? {
             if (bytes.size <= LIGHT) return mime to bytes
             var picture = BitmapFactory.decodeByteArray(bytes, 0, bytes.size) ?: return null
-            for ((side, quality) in listOf(1600 to 80, 1280 to 70, 1000 to 60)) {
+            for ((side, quality) in listOf(1600 to 80, 1600 to 60, 1280 to 55, 1000 to 50)) {
                 val scale = side.toFloat() / maxOf(picture.width, picture.height)
                 if (scale < 1) picture = Bitmap.createScaledBitmap(picture, (picture.width * scale).toInt().coerceAtLeast(1),
                     (picture.height * scale).toInt().coerceAtLeast(1), true)
                 val out = ByteArrayOutputStream()
-                picture.compress(Bitmap.CompressFormat.JPEG, quality, out)
-                if (out.size() <= LIGHT || side == 1000) return "image/jpeg" to out.toByteArray()
+                picture.compress(Bitmap.CompressFormat.WEBP_LOSSY, quality, out)
+                if (out.size() <= LIGHT || side == 1000) return "image/webp" to out.toByteArray()
             }
             return null
         }
-        private const val LIGHT = 100_000
+        private const val LIGHT = 60_000
     }
 }

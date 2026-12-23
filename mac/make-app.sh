@@ -16,13 +16,20 @@ swift build -c release
 APP="build/Bridge.app"
 rm -rf "$APP"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
-cp .build/release/BridgeMac "$APP/Contents/MacOS/Bridge"
+# swift build marks the app as built with the oldest macOS it runs on, and macOS
+# then draws every standard control in that age's style. Say which SDK it really was.
+vtool -set-build-version macos 13.0 "$(xcrun --show-sdk-version)" -replace \
+      -output "$APP/Contents/MacOS/Bridge" .build/release/BridgeMac
 cp Bridge.icns MenuBarIcon.png MenuBarIcon@2x.png "$APP/Contents/Resources/"   # regenerate with ../assets/make-icons.sh
+# The phone app's typeface, for the pictures of a phone (SIL Open Font License).
+cp ../android/app/src/main/res/font/google_sans_flex.ttf "$APP/Contents/Resources/"
+cp ../android/app/src/main/assets/licenses/*[Ff]lex* "$APP/Contents/Resources/GoogleSansFlex-OFL.txt"
 
 # Bundle the two command-line tools so a downloaded Bridge works with nothing
 # else installed: dumbpipe (the tunnel) and adb (Set Up Over USB only). Both
-# are Apache-2.0/MIT; see ../NOTICE. Taken from Homebrew if present, otherwise
-# from ./vendor (put the binaries there by hand on a machine without Homebrew).
+# are Apache-2.0/MIT; see ../NOTICE. dumbpipe is Bridge's own build, which
+# knows Bridge's relay (../tunnel/build.sh makes it); adb comes from the Android
+# tools, or from ./vendor (put it there by hand on a machine without them).
 bundle_tool() {
     local name="$1"; shift
     for candidate in "$@" "vendor/$name"; do
@@ -34,7 +41,8 @@ bundle_tool() {
     done
     echo "warning: $name not found; the app will look for it on the system instead" >&2
 }
-bundle_tool dumbpipe /opt/homebrew/bin/dumbpipe /usr/local/bin/dumbpipe
+[ -x ../tunnel/out/dumbpipe ] || ../tunnel/build.sh
+bundle_tool dumbpipe ../tunnel/out/dumbpipe
 bundle_tool adb /opt/homebrew/share/android-commandlinetools/platform-tools/adb \
                 /usr/local/share/android-commandlinetools/platform-tools/adb \
                 "$HOME/Library/Android/sdk/platform-tools/adb"
@@ -60,6 +68,9 @@ cat > "$APP/Contents/Info.plist" <<PLIST
 </dict>
 </plist>
 PLIST
+
+# Holds the keychain entry; copied as it is, never re-signed (see keeper/keeper.c).
+cp keeper/bridge-keychain "$APP/Contents/MacOS/bridge-keychain"
 
 # Sign the bundled tools first (nested code must be signed before the bundle),
 # then the app. --deep is deprecated but the CLT toolchain has nothing better

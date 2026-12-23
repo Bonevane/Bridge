@@ -20,6 +20,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         NSApp.setActivationPolicy(.accessory)
         _ = sigterm
         statusItem = StatusItemController(bridge: BridgeController.shared)
+        // The menu gets out of the way of a window it opened.
+        BridgeController.shared.onWindowOpened = { [weak self] in self?.statusItem?.closePanel() }
+        if !BridgeController.shared.isPaired { BridgeController.shared.openSetup() }
         // Resume the background helpers the user had switched on.
         NotificationBridge.requestPermission()
         UNUserNotificationCenter.current().delegate = PhoneNotificationDelegate.shared
@@ -57,6 +60,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         if !stillOpen && NSApp.activationPolicy() == .regular { NSApp.setActivationPolicy(.accessory) }
     }
 
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        PhoneFilesModel.quitting = true
+        return .terminateNow
+    }
+
     func applicationWillTerminate(_ notification: Notification) {
         BridgeController.shared.stopProcessesNow()
     }
@@ -89,5 +97,15 @@ struct BridgeApp: App {
         Settings {
             SettingsView(bridge: bridge)
         }
+        .onlyWhenAsked()
+    }
+}
+
+private extension Scene {
+    /// Newer systems open an app's only window as it launches; this one waits
+    /// until it's asked for.
+    func onlyWhenAsked() -> some Scene {
+        if #available(macOS 15.0, *) { return defaultLaunchBehavior(.suppressed).restorationBehavior(.disabled) }
+        return self
     }
 }

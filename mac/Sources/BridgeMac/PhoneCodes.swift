@@ -26,7 +26,7 @@ struct AuthCode: Identifiable, Equatable {
     }
 }
 
-/// Codes from the phone, for the menu's card and the Codes window. Only fed
+/// Codes from the phone, for the menu's card and the Auth Codes page. Only fed
 /// when the phone's "Share codes with computers" is on: the phone sends
 /// nothing code-shaped otherwise.
 @MainActor
@@ -142,8 +142,8 @@ final class PhoneCodes: ObservableObject {
 
     static func describe(_ why: String) -> String {
         switch why {
-        case "off": return "Turn on “Share codes with computers” in Bridge on your phone, under Banking and security."
-        case "helper": return "The phone’s helper isn’t running. Turn on Keep Ready on the phone, or mirror it once."
+        case "off": return "Turn on “Auth codes” in Bridge on your phone."
+        case "helper": return "The phone’s helper isn’t running. Tap Get ready in Bridge on the phone, or mirror it once."
         case "noapp": return "Google Authenticator isn’t installed on the phone."
         case "nocodes": return "Authenticator didn’t show any codes. If it has its own screen lock, Bridge can’t read it."
         case "unreachable": return "The phone isn’t nearby. Codes come over Bluetooth, or over the tunnel while it’s on."
@@ -192,7 +192,7 @@ func spacedCode(_ code: String) -> String {
     return code[..<mid] + " " + code[mid...]
 }
 
-// MARK: - Codes window
+// MARK: - Auth Codes
 
 /// Drives the countdown: one tick a second while the window is open.
 private final class Clock: ObservableObject {
@@ -216,8 +216,8 @@ struct CodesView: View {
         Form {
             Section {
                 if codes.recent.isEmpty {
-                    Text(codes.sharing ? "Codes from texts and email show up here for 10 minutes."
-                                       : "Turn on “Share codes with computers” on your phone to see codes from texts and email here.")
+                    Text(codes.sharing ? "From texts and email, for 10 minutes."
+                                       : "Turn on “Auth codes” in Bridge on your phone to see them here.")
                         .font(.callout).foregroundStyle(.secondary)
                 } else {
                     ForEach(codes.recent) { c in
@@ -229,8 +229,6 @@ struct CodesView: View {
             } header: { Text("Recent") }
 
             Section {
-                TextField("Search", text: $codes.search)
-                    .textFieldStyle(.roundedBorder)
                 switch codes.load {
                 case .loading where codes.accounts.isEmpty, .idle:
                     HStack(spacing: 8) {
@@ -261,14 +259,15 @@ struct CodesView: View {
                     Spacer()
                     if codes.load == .loading && !codes.accounts.isEmpty {
                         ProgressView().controlSize(.mini)
-                    } else {
-                        Text("read from your phone").font(.caption).foregroundStyle(.tertiary)
                     }
                 }
             }
         }
         .formStyle(.grouped)
-        .frame(minWidth: 360, minHeight: 420)
+        .windowBar("Auth Codes", "From your phone", search: $codes.search) {
+            Button { codes.refresh() } label: { Label("Refresh", systemImage: "arrow.clockwise") }
+                .disabled(codes.load == .loading).help("Read them again")
+        }
         .onAppear {
             codes.windowOpened()
             clock.start { Task { @MainActor in PhoneCodes.shared.tick() } }
@@ -329,29 +328,5 @@ struct Countdown: View {
         }
         .frame(width: 16, height: 16)
         .help("\(seconds) seconds left")
-    }
-}
-
-final class CodesWindow: NSWindow {
-    init() {
-        super.init(contentRect: NSRect(x: 0, y: 0, width: 400, height: 560),
-                   styleMask: [.titled, .closable, .resizable, .miniaturizable],
-                   backing: .buffered, defer: false)
-        title = "Codes"
-        isReleasedWhenClosed = false
-        contentView = NSHostingView(rootView: CodesView())
-        center()
-    }
-
-    func show() {
-        NSApp.setActivationPolicy(.regular)
-        NSApp.activate(ignoringOtherApps: true)
-        makeKeyAndOrderFront(nil)
-        PhoneCodes.shared.windowOpened()
-    }
-
-    override func close() {
-        PhoneCodes.shared.windowClosed()
-        super.close()
     }
 }

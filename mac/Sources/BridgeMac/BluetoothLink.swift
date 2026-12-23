@@ -54,6 +54,9 @@ final class BluetoothLink: NSObject {
     /// Authenticator codes, answering `codes`: "ok <phone ms>" then
     /// "account\tcode" lines, or "err <why>" (Codes.kt).
     private static let typeCodes: UInt8 = 11
+    private static let typeShared: UInt8 = 12
+    /// The phone's wallpaper, answering `wallpaper` (LockPicture.kt).
+    private static let typeWallpaper: UInt8 = 13
 
     private var central: CBCentralManager?
     private var phone: CBPeripheral?
@@ -87,6 +90,11 @@ final class BluetoothLink: NSObject {
     var onArt: ((String, Data) -> Void)?
     /// The phone's answer to `codes`, as text (see typeCodes).
     var onCodes: ((String) -> Void)?
+    /// Files shared to Bridge on the phone are waiting: "<count>\t<bytes>\t<first name>".
+    var onShared: ((String) -> Void)?
+
+    /// The phone's wallpaper, see PhonePicture.
+    var onWallpaper: ((String) -> Void)?
 
     /// True while the phone is connected and subscribed.
     private(set) var isLinked = false {
@@ -269,7 +277,8 @@ final class BluetoothLink: NSObject {
     }
 
     /// "update check|install|pause|cancel" for the phone app's own updater,
-    /// or "renew key": things the phone does by itself once asked.
+    /// "renew key", "pause", "resume", "mode anywhere|nearby" or "wallpaper":
+    /// things the phone does by itself once asked.
     func phoneCommand(_ text: String) {
         send(type: Self.typeCommand, text: text)
     }
@@ -372,6 +381,8 @@ final class BluetoothLink: NSObject {
         case Self.typeClipboard: onClipboard(text)
         case Self.typePing: break        // liveness only
         case Self.typeCodes: onCodes?(text)
+        case Self.typeShared: onShared?(text)
+        case Self.typeWallpaper: onWallpaper?(text)
         case Self.typeRemoved:
             if let id = Int(text.trimmingCharacters(in: .whitespaces)) { onRemoved?(id) }
         case Self.typeMedia:
@@ -477,6 +488,16 @@ extension BluetoothLink: CBCentralManagerDelegate, CBPeripheralDelegate {
 
     func centralManager(_ manager: CBCentralManager, didFailToConnect peripheral: CBPeripheral, error: Error?) {
         if wanted { manager.scanForPeripherals(withServices: [Self.service]) }
+    }
+
+    /// The phone's app was replaced or restarted: the connection stays up, but
+    /// what we subscribed to is gone. Drop it and link afresh, rather than
+    /// notice the silence more than a minute later.
+    func peripheral(_ peripheral: CBPeripheral, didModifyServices invalidated: [CBService]) {
+        guard peripheral === phone, invalidated.contains(where: { $0.uuid == Self.service }) else { return }
+        log("Bluetooth: Bridge restarted on the phone; linking again")
+        isLinked = false
+        central?.cancelPeripheralConnection(peripheral)
     }
 
     func peripheral(_ peripheral: CBPeripheral, didDiscoverServices error: Error?) {

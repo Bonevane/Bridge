@@ -1,6 +1,7 @@
 import AppKit
 import AVFoundation
 import CoreMedia
+import VideoToolbox
 
 /// Turns scrcpy's raw H.264 packets into pixels.
 ///
@@ -13,6 +14,10 @@ final class H264Player: NSView {
     let layerView = AVSampleBufferDisplayLayer()
     private var format: CMVideoFormatDescription?
     private var waitingForKeyframe = true
+    /// Set from the stream's codec id before its first packet.
+    var hevc = false
+    /// H.265 only where the Mac decodes it in hardware (every Apple Silicon Mac, most since 2017).
+    static let canHEVC = VTIsHardwareDecodeSupported(kCMVideoCodecType_HEVC)
 
     override init(frame: NSRect) {
         super.init(frame: frame)
@@ -79,6 +84,7 @@ final class H264Player: NSView {
 
     private func makeFormat(fromConfig data: [UInt8]) -> CMVideoFormatDescription? {
         let units = nalUnits(data)
+        if hevc { return makeHEVCFormat(units) }
         guard let sps = units.first(where: { ($0.first ?? 0) & 0x1f == 7 }),
               let pps = units.first(where: { ($0.first ?? 0) & 0x1f == 8 }) else { return nil }
         let spsArray = Array(sps), ppsArray = Array(pps)
@@ -92,6 +98,24 @@ final class H264Player: NSView {
                     parameterSetPointers: pointers, parameterSetSizes: sizes,
                     nalUnitHeaderLength: 4, formatDescriptionOut: &format)
             }
+        }
+        return status == noErr ? format : nil
+    }
+
+    /// H.265 has a third parameter set (VPS), and its NAL type sits elsewhere in the header.
+    private func makeHEVCFormat(_ units: [ArraySlice<UInt8>]) -> CMVideoFormatDescription? {
+        let sets = [32, 33, 34].compactMap { type in units.first { Int(($0.first ?? 0) >> 1) & 0x3f == type }.map(Array.init) }
+        guard sets.count == 3 else { return nil }
+        // One block of memory for all three, so the pointers stay valid together.
+        let all = sets.flatMap { $0 }
+        var format: CMVideoFormatDescription?
+        let status = all.withUnsafeBufferPointer { base -> OSStatus in
+            var at = 0
+            let pointers = sets.map { set -> UnsafePointer<UInt8> in defer { at += set.count }; return base.baseAddress! + at }
+            return CMVideoFormatDescriptionCreateFromHEVCParameterSets(
+                allocator: kCFAllocatorDefault, parameterSetCount: 3,
+                parameterSetPointers: pointers, parameterSetSizes: sets.map(\.count),
+                nalUnitHeaderLength: 4, extensions: nil, formatDescriptionOut: &format)
         }
         return status == noErr ? format : nil
     }

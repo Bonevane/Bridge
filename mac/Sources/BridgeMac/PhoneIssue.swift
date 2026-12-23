@@ -10,6 +10,15 @@ struct PhoneIssue: Identifiable {
     let kind: String
     let title: String
     let detail: String
+    /// The same in one short line, for the menu.
+    var short: String {
+        switch kind {
+        case "keylost", "nogrant": return "Permission lost. Plug the phone in once to fix it."
+        case "keyexp", "keycheck": return title.replacingOccurrences(of: "Bridge's permission on the phone", with: "The phone's permission")
+        case "nolistener": return "Notifications stopped. Open Bridge on the phone to fix it."
+        default: return title
+        }
+    }
     let isError: Bool
     let action: Action
     var id: String { kind }
@@ -43,7 +52,7 @@ struct PhoneIssue: Identifiable {
             detail = "Android forgets permissions that go unused. The phone renews it by itself on Wi-Fi it knows; Renew Now does it straight away."
             isError = false; action = .renew
         case "keycheck":
-            title = "The phone needs to check Bridge's permission"
+            title = "Bridge's permission on the phone needs a check"
             detail = "Android forgets debugging permissions that go unused. With the phone on its usual Wi-Fi, click Renew Now (or tap Check now on the phone); after that it keeps it fresh by itself."
             isError = false; action = .renew
         case "nolistener":

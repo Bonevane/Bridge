@@ -187,14 +187,15 @@ final class NotificationBridge {
         let reply = UNTextInputNotificationAction(identifier: "reply", title: "Reply", options: [],
                                                   textInputButtonTitle: "Send", textInputPlaceholder: "Reply")
         let copy = UNNotificationAction(identifier: "copyCode", title: "Copy Code", options: [])
+        let open = UNNotificationAction(identifier: "openOnPhone", title: "Open App", options: [.foreground])
         UNUserNotificationCenter.current().setNotificationCategories([
-            UNNotificationCategory(identifier: Category.code, actions: [copy], intentIdentifiers: [],
+            UNNotificationCategory(identifier: Category.code, actions: [copy, open], intentIdentifiers: [],
                                    options: [.customDismissAction]),
-            UNNotificationCategory(identifier: Category.codeReply, actions: [copy, reply], intentIdentifiers: [],
+            UNNotificationCategory(identifier: Category.codeReply, actions: [copy, reply, open], intentIdentifiers: [],
                                    options: [.customDismissAction]),
-            UNNotificationCategory(identifier: Category.reply, actions: [reply], intentIdentifiers: [],
+            UNNotificationCategory(identifier: Category.reply, actions: [reply, open], intentIdentifiers: [],
                                    options: [.customDismissAction]),
-            UNNotificationCategory(identifier: Category.plain, actions: [], intentIdentifiers: [],
+            UNNotificationCategory(identifier: Category.plain, actions: [open], intentIdentifiers: [],
                                    options: [.customDismissAction]),
         ])
     }
@@ -224,6 +225,10 @@ final class PhoneNotificationDelegate: NSObject, UNUserNotificationCenterDelegat
             Task { @MainActor in BridgeController.shared.replyOnPhone(id: id, text: text) }
         } else if response.actionIdentifier == UNNotificationDismissActionIdentifier {
             Task { @MainActor in BridgeController.shared.dismissOnPhone(id: id) }
+        } else if response.actionIdentifier == "openOnPhone" {
+            // Only when asked for from the notification's menu; a plain click
+            // opens nothing. Opens the chat or email it's about, in the phone window.
+            Task { @MainActor in BridgeController.shared.openOnPhone(id: id) }
         }
     }
 

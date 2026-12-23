@@ -32,15 +32,29 @@ final class Session {
     // just gets a fresh keyframe). After a quiet stretch we step back up.
     private var baseOptions = ""
     private var targetBitrate = 0          // bits/s the user chose
-    private var level = 0                  // 0 = target, 1 = half, 2 = quarter, 3 = eighth
+    private(set) var level = 0             // 0 = target, 1 = half, 2 = quarter, 3 = eighth
     private var restarting = false
     private var firstPts: Int64 = 0, firstArrival: Double = 0
     private var minLag: Double = .infinity
     private var slowSince: Double? = nil
     private var levelStart: Double = 0
+    /// How long a lower level must run clean before a step up is tried. Every
+    /// try restarts the stream, so a link that can't keep up shouldn't be tried
+    /// every 30 s: each failed try doubles the wait, up to 8 minutes.
+    private var stepUpAfter: Double = 30
+    private var lastStepUp: Double = 0
 
-    init(port: Int, player: H264Player) {
+    /// Set for an app in its own window: no sound, and this app is started on
+    /// the stream's own screen.
+    private var app: String?
+
+    /// `slowedTo`: the bit rate the last session on this network ended up at, if
+    /// it had to slow down, so a slow link isn't tried at full rate again.
+    init(port: Int, player: H264Player, slowedTo: Double = 0, limit: (bits: Double, at: Double)? = nil, app: String? = nil) {
+        self.app = app
+        self.limit = limit
         self.port = port
+        startAt = slowedTo
         self.player = player
     }
 
@@ -51,12 +65,32 @@ final class Session {
         if let bits = options.split(separator: " ").first(where: { $0.hasPrefix("video_bit_rate=") }) {
             targetBitrate = Int(bits.dropFirst("video_bit_rate=".count)) ?? 4_000_000
         }
+        if startAt > 0 { level = (0...3).first { Double(bitrate(at: $0)) <= startAt * 1.01 } ?? 3 }
         try open()
     }
 
+    /// What it had to slow down to, in bits a second; 0 at full rate. (Not the
+    /// level: that means something else when the bitrate setting changes.)
+    var slowedTo: Double { level == 0 ? 0 : Double(bitrate(at: level)) }
+    private let startAt: Double
+
+    /// H.265 when both ends can: at the same data rate it looks better than
+    /// H.264, most of all at the low rates that matter on a slow link. Turned off
+    /// for good (until Bridge restarts) if this phone's encoder can't do it.
+    private static var hevcWorks = H264Player.canHEVC
+    private var usingHEVC = false
+    private var gotFrame = false
+    /// When the last piece of video came in: proof that the phone is there.
+    private(set) var lastArrival = Date.distantPast
+    private static var hevcFailures = 0
+
+    private func bitrate(at level: Int) -> Int {
+        max(targetBitrate >> level, 250_000)
+    }
+
     private func currentOptions() -> String {
-        let bitrate = max(targetBitrate >> level, 300_000)
-        var opts = "\(baseOptions) video_bit_rate=\(bitrate)"
+        usingHEVC = Self.hevcWorks
+        var opts = "\(baseOptions) video_bit_rate=\(bitrate(at: level))" + (usingHEVC ? " video_codec=h265" : "")
         if level >= 3 { opts += " max_size=720" }   // keep text readable at very low rates
         return opts
     }
@@ -67,34 +101,51 @@ final class Session {
         try v.write("VIDEO \(options)\n")
         let reply = try v.readLine()
         guard reply.hasPrefix("OK scid=") else { throw TCPStream.StreamError.failed("phone: \(reply)") }
-        let scid = String(reply.dropFirst("OK scid=".count))
+        let words = reply.dropFirst("OK scid=".count).split(separator: " ")
+        guard let scid = words.first else { throw TCPStream.StreamError.failed("phone: \(reply)") }
+        // The app is still open there, as you left it: starting it again could
+        // take you back to its first page.
+        let kept = words.contains("kept")
 
-        let a = try TCPStream(port: port)
-        try a.write("AUDIO \(scid)\n")
-        let areply = try a.readLine()
-        guard areply.hasPrefix("OK") else { throw TCPStream.StreamError.failed("phone: \(areply)") }
-
+        // Both at once: each takes a few round trips through the tunnel.
+        let a = app == nil ? try TCPStream(port: port) : nil
         let c = try TCPStream(port: port)
+        try a?.write("AUDIO \(scid)\n")
         try c.write("CTRL \(scid)\n")
+        if let areply = try a?.readLine(), !areply.hasPrefix("OK") { throw TCPStream.StreamError.failed("phone: \(areply)") }
         let creply = try c.readLine()
         guard creply.hasPrefix("OK") else { throw TCPStream.StreamError.failed("phone: \(creply)") }
 
+        // The 30 s read limit was for the opening exchange. Left on, half a
+        // minute of still screen counted as a lost connection, and the same of
+        // silence ended the sound and the phone's clipboard for good. A phone
+        // that's really gone is found by asking it (startSessionWatchdog).
+        v.waitForever(); a?.waitForever(); c.waitForever()
         video = v
         audio = a
         control = c
+        gotFrame = false; recentBytes.removeAll()
         firstArrival = 0; minLag = .infinity; slowSince = nil; levelStart = Date().timeIntervalSince1970
-        try? c.write(ScrcpyProtocol.getClipboard())   // start in sync with the phone
+        if let app = app {
+            if !kept { try c.write(ScrcpyProtocol.startApp(app)) }
+        } else {
+            try? c.write(ScrcpyProtocol.getClipboard())   // start in sync with the phone
+        }
         Thread(block: { [weak self] in self?.readVideo(v) }).start()
-        Thread(block: { [weak self] in self?.readAudio(a) }).start()
+        if let a = a { Thread(block: { [weak self] in self?.readAudio(a) }).start() }
         Thread(block: { [weak self] in self?.readControl(c) }).start()
     }
 
     /// Restarts the stream one bitrate level up or down. Called from the video thread.
     private func changeLevel(to newLevel: Int, reason: String) {
         guard !restarting, !stopped, newLevel != level, (0...3).contains(newLevel) else { return }
-        restarting = true
         level = newLevel
-        onLog?("\(reason): bitrate → \(max(targetBitrate >> level, 300_000) / 1000) kbps")
+        restart("\(reason): bitrate → \(bitrate(at: level) / 1000) kbps")
+    }
+
+    private func restart(_ why: String) {
+        restarting = true
+        onLog?(why)
         video?.closeStream(); audio?.closeStream(); control?.closeStream()
         Thread { [weak self] in
             guard let self = self else { return }
@@ -103,7 +154,34 @@ final class Session {
                 DispatchQueue.main.async { self.onEnd?("restart failed: \(error.localizedDescription)") }
             }
             self.restarting = false
+            self.sendHeld()
         }.start()
+    }
+
+    /// Bytes of recent frames, with when they arrived.
+    private var recentBytes: [(at: Double, count: Int)] = []
+
+    /// What the link managed the last time it was too slow, and when. A still
+    /// screen always looks "fine again", and every try at more quality costs a
+    /// few seconds' standstill, so nothing above this is tried for ten minutes.
+    private(set) var limit: (bits: Double, at: Double)?
+
+    private func worthTrying(_ level: Int, _ now: Double) -> Bool {
+        guard let limit = limit, now - limit.at < 600 else { return true }
+        return Double(bitrate(at: level)) <= limit.bits * 0.8
+    }
+
+    /// While frames are queueing, what arrives is what the link can carry: so
+    /// go straight to the level that fits it (with a fifth to spare), instead of
+    /// one step at a time with a few seconds' standstill for each.
+    private func levelThatFits(_ now: Double) -> Int {
+        let window = recentBytes.filter { now - $0.at < 1.5 }
+        guard let first = window.first, now - first.at > 0.5 else { return level + 1 }
+        let carried = Double(window.reduce(0) { $0 + $1.count }) * 8 / (now - first.at)
+        var fit = level + 1
+        while fit < 3, Double(bitrate(at: fit)) > carried * 0.8 { fit += 1 }
+        limit = (carried, now)
+        return fit
     }
 
     /// Per-frame lag bookkeeping. `pts` in microseconds from the phone.
@@ -123,11 +201,19 @@ final class Session {
         if PhoneFiles.transferActive { slowSince = nil; return }   // the transfer backs off by itself
         if backlog > 0.35 {
             if slowSince == nil { slowSince = now }
-            if now - slowSince! > 1.5, level < 3 { changeLevel(to: level + 1, reason: "Link is slow (\(Int(backlog * 1000)) ms behind)") }
+            if now - slowSince! > 1.5, level < 3 {
+                // Slow again soon after stepping up: that step was the mistake.
+                if lastStepUp > 0 { stepUpAfter = now - lastStepUp < 60 ? min(stepUpAfter * 2, 480) : 30 }
+                lastStepUp = 0
+                changeLevel(to: levelThatFits(now), reason: "Link is slow (\(Int(backlog * 1000)) ms behind)")
+            }
         } else {
             slowSince = nil
-            // Clean for 30 s at a reduced level: try one step up.
-            if level > 0, now - levelStart > 30, backlog < 0.1 { changeLevel(to: level - 1, reason: "Link looks fine again") }
+            // Clean for a while at a reduced level: try one step up.
+            if level > 0, now - levelStart > stepUpAfter, backlog < 0.1, worthTrying(level - 1, now) {
+                lastStepUp = now
+                changeLevel(to: level - 1, reason: "Link looks fine again")
+            }
         }
     }
 
@@ -139,27 +225,51 @@ final class Session {
         audioPlayer.stop()
     }
 
-    /// Sends a dropped file to the phone's Download folder over its own stream.
-    /// Runs on a background thread; `completion` gets the phone's reply line.
-    /// Streams from disk (it used to read the whole file into memory first,
-    /// which a multi-gigabyte video could not survive).
-    /// Queued behind any other transfer. `completion(message, ok)`.
-    func pushFile(_ url: URL, progress: @escaping (UInt64, UInt64) -> Void, completion: @escaping (String, Bool) -> Void) {
+    /// Sends dropped files and folders to the phone's Download folder, queued
+    /// behind any other transfer and streamed from disk. A lost connection is
+    /// waited out: mirroring reconnects, and the file goes on where it stopped.
+    func pushFiles(_ urls: [URL], completion: @escaping (String) -> Void) {
         let port = self.port
+        let number = PhoneFiles.newJob()
+        let job = Transfers.shared.add("Sending", count: urls.count)
         PhoneFiles.queue.async {
+            defer { Transfers.shared.remove(job) }
             do {
-                let reply = try PhoneFiles.push(port: port, url: url, progress: progress)
-                completion("\(url.lastPathComponent): \(reply)", true)
+                try PhoneFiles.begin(number)
+                completion(try PhoneFiles.sendAll(port: port, urls: urls, dir: "", job: job))
+            } catch is PhoneFiles.Unsupported {
+                completion("Update Bridge on the phone to send whole folders.")
             } catch {
-                completion("Couldn't send \(url.lastPathComponent): \(error.localizedDescription)", false)
+                completion("Couldn't send: \(error.localizedDescription)")
             }
+        }
+    }
+
+    private var held: [[UInt8]] = []       // only touched on controlQueue
+    private static let worthKeeping: Set<UInt8> = [0, 1, ScrcpyProtocol.setClipboard]   // key, text, clipboard
+
+    /// Sends what was typed during a restart, now that it's over.
+    private func sendHeld() {
+        controlQueue.async { [weak self] in
+            guard let self = self, !self.restarting else { return }
+            for m in self.held { try? self.control?.write(m) }
+            self.held.removeAll()
         }
     }
 
     func send(_ message: [UInt8]) {
         controlQueue.async { [weak self] in
-            guard let c = self?.control else { return }
-            try? c.write(message)
+            guard let self = self, !self.stopped else { return }
+            // While the stream restarts (a change of quality, a few seconds)
+            // there's nowhere to send to. Keys, text and pastes wait for the
+            // new one; touches don't: they'd land on a screen that has moved on.
+            if self.restarting {
+                if let kind = message.first, Self.worthKeeping.contains(kind), self.held.count < 200 { self.held.append(message) }
+                return
+            }
+            for m in self.held { try? self.control?.write(m) }
+            self.held.removeAll()
+            try? self.control?.write(message)
         }
     }
 
@@ -171,6 +281,7 @@ final class Session {
             deviceName = String(decoding: name.prefix { $0 != 0 }, as: UTF8.self)
             let codec = try s.readExactly(4)
             onLog?("Video from \(deviceName), codec \(String(decoding: codec, as: UTF8.self))")
+            player.hevc = codec == Array("h265".utf8)
 
             while !stopped {
                 let header = try s.readExactly(12)
@@ -187,9 +298,23 @@ final class Session {
                 let isKey = ptsAndFlags & (1 << 61) != 0
                 let data = try s.readExactly(size)
                 player.handle(packet: data, isConfig: isConfig, isKeyframe: isKey)
+                if !gotFrame, !isConfig { gotFrame = true; if usingHEVC { Self.hevcFailures = 0 } }
+                let now = Date().timeIntervalSince1970
+                recentBytes.append((now, size))
+                lastArrival = Date()
+                if recentBytes.count > 400 { recentBytes.removeFirst(200) }
                 if !isConfig { observe(pts: Int64(ptsAndFlags & ((1 << 61) - 1))) }
             }
         } catch {
+            // It ended before showing anything, with H.265: most likely this
+            // phone can't encode it. Say it again in H.264, which all can.
+            if !stopped, !restarting, s === video, usingHEVC, !gotFrame, Self.hevcWorks {
+                // Once may just be the connection dropping: try the same again.
+                Self.hevcFailures += 1
+                Self.hevcWorks = Self.hevcFailures < 2
+                restart(Self.hevcWorks ? "The video ended before it began; trying again" : "This phone can't send H.265; using H.264")
+                return
+            }
             if !stopped && !restarting && s === video { DispatchQueue.main.async { self.onEnd?(error.localizedDescription) } }
         }
     }

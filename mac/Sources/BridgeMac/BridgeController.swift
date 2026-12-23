@@ -1,12 +1,13 @@
 import AppKit
 import Foundation
 import ServiceManagement
+import SwiftUI
 
 /// Everything the menu does: pairing over USB, and Connect / Disconnect.
 ///
 /// Connect: dumbpipe connect-tcp --addr 127.0.0.1:7555 <ticket>, then "START"
 /// over that port (phone brings up its daemon), then the VIDEO/CTRL streams.
-/// adb is only used by "Set up over USB".
+/// adb is only used by "Set Up Over USB".
 @MainActor
 final class BridgeController: ObservableObject {
     static let shared = BridgeController()
@@ -19,7 +20,7 @@ final class BridgeController: ObservableObject {
     }
 
     // Must match the Android app.
-    static let phonePackage = "com.bonevane.bridge"
+    nonisolated static let phonePackage = "com.bonevane.bridge"
     static let ticketURI = "content://com.bonevane.bridge.ticket/ticket"
 
     @Published var phase: Phase = .idle
@@ -59,7 +60,10 @@ final class BridgeController: ObservableObject {
 
     /// Set Up Over USB (or a pasted ticket) has happened.
     var isPaired: Bool { !ticket.isEmpty && !pairSecret.isEmpty }
-    @Published var bitrateMbps: Int {
+    /// 0.6 is the default because more hardly looks better on a phone's screen
+    /// this size (measured), and it's what the relay and slow links have to carry.
+    static let bitrates: [Double] = [0.6, 1, 1.5, 2, 3, 4, 6, 8, 12, 16]
+    @Published var bitrateMbps: Double {
         didSet { UserDefaults.standard.set(bitrateMbps, forKey: "bitrateMbps") }
     }
     @Published var maxSize: Int {
@@ -86,7 +90,7 @@ final class BridgeController: ObservableObject {
                 if !syncClipboard { syncClipboard = true }
                 if !keepReady {
                     keepReady = true   // pushes MODE keep; the daemon must stay up
-                    notice = "Keeping the phone ready too: background clipboard needs it."
+                    notice = "The phone stays ready too: the clipboard needs it."
                 }
             }
             updateBackgroundClipboard()
@@ -106,6 +110,8 @@ final class BridgeController: ObservableObject {
     /// Reported by the phone over Bluetooth, so the Mac can say what works.
     @Published var phoneDaemonAlive = false
     @Published var phoneTunnelOn = false
+    /// The phone's tunnel has reached a relay; nil when the phone doesn't say (before 0.4.0).
+    var phoneTunnelReady: Bool?
 
     /// Keep mirroring notifications when the phone is out of Bluetooth range, by
     /// holding a tunnel open. Costs battery and data, so it's off by default.
@@ -173,7 +179,7 @@ final class BridgeController: ObservableObject {
     private var tunnel: Process?
     private var mirror: Process?
     private var session: Session?
-    private var sessionWindow: SessionWindow?
+    private(set) var sessionWindow: SessionWindow?
     private var userStopped = false
 
     private init() {
@@ -185,7 +191,7 @@ final class BridgeController: ObservableObject {
         }
         ticket = Keychain.get("ticket") ?? ""
         pairSecret = Keychain.get("pairSecret") ?? ""
-        bitrateMbps = defaults.object(forKey: "bitrateMbps") as? Int ?? 4
+        bitrateMbps = defaults.object(forKey: "bitrateMbps") as? Double ?? 0.6
         maxSize = defaults.object(forKey: "maxSize") as? Int ?? 1280
         turnScreenOff = defaults.bool(forKey: "turnScreenOff")
         keepReady = defaults.object(forKey: "keepReady") as? Bool ?? true
@@ -223,6 +229,7 @@ final class BridgeController: ObservableObject {
         sleepObservers.append(center.addObserver(forName: NSWorkspace.willSleepNotification, object: nil, queue: .main) { [weak self] _ in
             MainActor.assumeIsolated {
                 guard let self = self else { return }
+                self.closeAppWindows("the Mac is going to sleep")
                 self.sleeping = true
                 if self.bluetoothLinked || self.useBluetooth {
                     self.appendLog("Mac going to sleep: letting go of the phone until it wakes", source: "bluetooth")
@@ -239,6 +246,61 @@ final class BridgeController: ObservableObject {
                 self.updateBluetooth()
             }
         })
+        // macOS announces the lock screen only this way. Nobody is at the Mac,
+        // so phone apps shouldn't stay open on it.
+        sleepObservers.append(DistributedNotificationCenter.default().addObserver(
+            forName: Notification.Name("com.apple.screenIsLocked"), object: nil, queue: .main) { [weak self] _ in
+            MainActor.assumeIsolated { self?.closeAppWindows("the Mac was locked") }
+        })
+    }
+
+    /// Closes every phone app that has a window of its own, which also closes
+    /// it on the phone (unless it was open there before).
+    private func closeAppWindows(_ why: String) {
+        waitingApps = []
+        guard !appWindows.isEmpty else { return }
+        appendLog("Closing \(appWindows.count == 1 ? "the app window" : "\(appWindows.count) app windows"): \(why).")
+        for window in Array(appWindows.values) { window.close() }
+    }
+
+    // MARK: - One hour at a time
+
+    /// Mirroring stops by itself after this long, so one that was forgotten
+    /// doesn't eat the relay's monthly allowance, which everybody shares.
+    /// Starting it again starts a new hour.
+    private static let mirrorLimit: TimeInterval = 60 * 60
+    private var mirroringSince: Date?
+    private var limitTimer: Timer?
+    private var limitWarned = false
+
+    /// Called when a window with the phone's screen, or an app's, opens. The hour
+    /// runs from the first until none are left.
+    private func startMirrorLimit() {
+        guard limitTimer == nil else { return }
+        mirroringSince = Date()
+        limitWarned = false
+        limitTimer = Timer.scheduledTimer(withTimeInterval: 5, repeats: true) { [weak self] _ in
+            MainActor.assumeIsolated { self?.checkMirrorLimit() }
+        }
+    }
+
+    private func checkMirrorLimit() {
+        let windows = [sessionWindow].compactMap { $0 } + Array(appWindows.values)
+        guard !windows.isEmpty, let since = mirroringSince else {
+            limitTimer?.invalidate(); limitTimer = nil; mirroringSince = nil
+            return
+        }
+        let left = Self.mirrorLimit - Date().timeIntervalSince(since)
+        if left <= 0 {
+            limitTimer?.invalidate(); limitTimer = nil; mirroringSince = nil
+            appendLog("Mirroring reached its one hour limit.")
+            closeAppWindows("an hour is the limit")
+            if sessionWindow != nil { stopMirroring() }
+            notice = "Mirroring stopped after an hour. Start it again any time."
+        } else if left <= 60, !limitWarned {
+            limitWarned = true
+            for window in windows { window.showNote("Mirroring stops in a minute, after an hour. You can start it again right away.", for: 20) }
+        }
     }
 
     // MARK: - State helpers
@@ -276,6 +338,15 @@ final class BridgeController: ObservableObject {
     }
 
     private func fail(_ message: String) {
+        openWhenMirroring = nil
+        waitingApps = []                         // or they could never be picked again
+        apps.status = nil
+        apps.problem = Self.friendly(message)
+        // Switched on only for a session that didn't happen: off again.
+        if tunnelWokenForSession, tunnel == nil {
+            tunnelWokenForSession = false
+            if bluetoothLinked { bluetoothLink.setPhoneTunnel(false) }
+        }
         appendLog("Error: \(message)")          // the raw text, for the log
         phase = .failed(Self.friendly(message))
     }
@@ -283,10 +354,10 @@ final class BridgeController: ObservableObject {
     /// Known errors in plain words, with what to do; anything else as it came.
     static func friendly(_ raw: String) -> String {
         let rules: [(String, String)] = [
-        ("wireless debugging port not found", "Your phone needs Wi-Fi to restart its helper. Connect it to Wi-Fi, or plug it in and use Set up over USB."),
-        ("daemon did not answer", "Your phone's helper didn't start. Plug the phone in and use Set up over USB."),
-        ("WRITE_SECURE_SETTINGS", "This phone hasn't been set up yet. Plug it in and use Set up over USB."),
-        ("unauthorized", "The pairing doesn't match this phone any more. Pair again with Set up over USB."),
+        ("wireless debugging port not found", "Your phone needs Wi-Fi to restart its helper. Connect it to Wi-Fi, or plug it in and use Set Up Over USB."),
+        ("daemon did not answer", "Your phone's helper didn't start. Plug the phone in and use Set Up Over USB."),
+        ("WRITE_SECURE_SETTINGS", "This phone hasn't been set up yet. Plug it in and use Set Up Over USB."),
+        ("unauthorized", "The pairing doesn't match this phone any more. Pair again with Set Up Over USB."),
         ("scrcpy jar not found", "Your phone couldn't start screen sharing. Update the Bridge app on your phone, then try again."),
         ("scrcpy-server did not start", "Your phone couldn't start screen sharing. Update the Bridge app on your phone, then try again."),
         ("restart failed", "Mirroring stopped because the connection dropped. Click Mirror phone to start again."),
@@ -327,32 +398,20 @@ final class BridgeController: ObservableObject {
         return String(text[range])
     }
 
-    // MARK: - Set up over USB
+    // MARK: - Set Up Over USB
 
     /// Plug in the phone, click once: starts the phone app, reads its ticket,
     /// and switches adb to network mode (`adb tcpip 5555`).
     func setUpOverUSB() {
         guard !isBusy, !isConnected, let adb = adbPath() else { return }
         notice = nil
-        phase = .working("Looking for your phone on USB...")
+        setupFinished = false
+        phase = .working("Looking for your phone")
         let activity = "\(Self.phonePackage)/.MainActivity"
         let startAction = "\(Self.phonePackage).START"
         let ticketURI = Self.ticketURI
 
         Task {
-            // The phone may be sitting in Bluetooth-only mode with its tunnel off.
-            // Ask it to start one rather than failing with "couldn't reach phone".
-            if bluetoothLinked && !phoneTunnelOn {
-                phase = .working("Waking the phone's tunnel…")
-                if await !wakePhoneTunnel() {
-                    fail("The phone didn't start its tunnel. Turn it on from the phone's screen.")
-                    return
-                }
-                // We turned it on, so we turn it off again at Disconnect: the
-                // phone goes back to the free Nearby mode it was in.
-                tunnelWokenForSession = true
-                try? await Task.sleep(nanoseconds: 2_000_000_000)   // let it reach a relay
-            }
             _ = await background { Shell.run(adb, ["start-server"]) }
 
             // Which phone? `adb -d` refuses to guess when two are plugged in,
@@ -429,7 +488,7 @@ final class BridgeController: ObservableObject {
             // without it the phone can't restart its helper, so mirroring
             // would fail later with nothing to say why. Stop and say so now.
             if grant.output.contains("GRANT_RUNTIME_PERMISSIONS") {
-                fail("This phone blocks the last setup step. In Developer options, turn on \"USB debugging (Security settings)\" (Xiaomi asks for a SIM and a Mi account), then Set up over USB again.")
+                fail("This phone blocks the last setup step. In Developer options, turn on \"USB debugging (Security settings)\" (Xiaomi asks for a SIM and a Mi account), then Set Up Over USB again.")
                 return
             }
 
@@ -444,7 +503,9 @@ final class BridgeController: ObservableObject {
                 Shell.run(adb, ["-s", usbSerial, "shell", "content", "query", "--uri", ticketURI], timeout: 10).output.contains("keyOk=1")
             }
             if !keyKnown {
-                phase = .working("On the phone: tap \"Always allow\" for USB debugging…")
+                phase = .working("Waiting for you to tap Allow on the phone")
+                askingForOwnKey = true
+                defer { askingForOwnKey = false }
                 _ = await background { Shell.run(adb, ["-s", usbSerial, "tcpip", "5555"], timeout: 15) }
                 try? await Task.sleep(nanoseconds: 2_500_000_000)     // adbd restarts
                 _ = await background {
@@ -508,14 +569,37 @@ final class BridgeController: ObservableObject {
                 Shell.run(adb, ["-s", usbSerial, "shell", "am", "start", "-n", activity, "-a", "com.bonevane.bridge.NEARBY"], timeout: 10)
             }
             phase = .idle
-            notice = (keepReady
-                ? "Set up, and the helper is running. Unplug and click Mirror Phone."
-                : "Set up. Unplug and click Mirror Phone. After each session the phone locks down again; turn on \"Keep ready\" to skip that.")
-                + " The phone will now ask to pair over Bluetooth: accept it, that's the link for notifications and clipboard."
+            setupFinished = true
+            updateBluetooth()
         }
     }
 
-    struct USBPhone { let serial: String; let state: String; let name: String }
+    /// Set Up Over USB got all the way through (or a ticket was pasted).
+    @Published var setupFinished = false
+    /// Android is asking its second question: about the phone app's own key.
+    @Published var askingForOwnKey = false
+
+    /// Forget what went wrong last time.
+    func clearFailure() { if isFailed { phase = .idle } }
+
+    /// Pairs with the ticket on the clipboard. False, with [ticketProblem], if that isn't one.
+    @discardableResult func pasteTicket() -> Bool {
+        let words = (NSPasteboard.general.string(forType: .string) ?? "").split(whereSeparator: \.isWhitespace).map(String.init)
+        guard let first = words.first, first.hasPrefix("endpoint"), first.count > 30 else {
+            ticketProblem = "The clipboard doesn't hold a ticket. Copy it on the phone first."
+            return false
+        }
+        guard (words.count == 2 && words[1].count == 64) || (words.count == 1 && !pairSecret.isEmpty && first == ticket) else {
+            ticketProblem = "Only part of the ticket was copied. Use Copy on the phone."
+            return false
+        }
+        ticketProblem = nil
+        ticket = words.joined(separator: " ")
+        return true
+    }
+    @Published private(set) var ticketProblem: String?
+
+    struct USBPhone: Sendable { let serial: String; let state: String; let name: String }
 
     /// Parses `adb devices -l`, keeping only phones on USB (not TCP endpoints).
     nonisolated static func usbDevices(in listing: String) -> [USBPhone] {
@@ -610,51 +694,22 @@ final class BridgeController: ObservableObject {
 
         let currentTicket = ticket.trimmingCharacters(in: .whitespacesAndNewlines)
         guard currentTicket.hasPrefix("endpoint") else {
-            fail("No ticket yet. Use \"Set up over USB\" or paste the ticket from the phone app.")
-            return
-        }
-        guard let adb = adbPath() else { return }
-        guard let dumbpipe = Shell.find("dumbpipe") else {
-            fail("dumbpipe not found. Install it with: brew install dumbpipe")
+            fail("No ticket yet. Use \"Set Up Over USB\" or paste the ticket from the phone app.")
             return
         }
 
         userStopped = false
         notice = nil
         clipboardBridge.stop()   // the session will own the clipboard
-        phase = .working("Opening tunnel...")
-        let serial = self.serial
+        phase = .working("Connecting...")
         let port = localPort
 
         Task {
-            // The phone may be sitting in Bluetooth-only mode with its tunnel off.
-            // Ask it to start one rather than failing with "couldn't reach phone".
-            if bluetoothLinked && !phoneTunnelOn {
-                phase = .working("Waking the phone's tunnel…")
-                if await !wakePhoneTunnel() {
-                    fail("The phone didn't start its tunnel. Turn it on from the phone's screen.")
-                    return
-                }
-                // We turned it on, so we turn it off again at Disconnect: the
-                // phone goes back to the free Nearby mode it was in.
-                tunnelWokenForSession = true
-                try? await Task.sleep(nanoseconds: 2_000_000_000)   // let it reach a relay
-            }
-            _ = await background { Shell.run(adb, ["start-server"]) }
-            _ = await background { Shell.run(adb, ["disconnect", serial], timeout: 5) }
-
-            // Step 1: the tunnel (what terminal window 1 did).
-            let tunnelProcess = makeTunnelProcess(dumbpipe: dumbpipe)
-            tunnelProcess.terminationHandler = { process in
-                Task { @MainActor in BridgeController.shared.processEnded(process) }
-            }
-            do {
-                try tunnelProcess.run()
-            } catch {
-                fail("Couldn't start dumbpipe: \(error.localizedDescription)")
+            // Step 1: the tunnel.
+            if let problem = await openTransport() {
+                if !userStopped { fail(problem) }
                 return
             }
-            tunnel = tunnelProcess
 
             // Step 2: tell the phone to switch USB debugging on for this session.
             // Retried because the tunnel needs a moment to find the phone.
@@ -662,10 +717,17 @@ final class BridgeController: ObservableObject {
             var reply: String?
             for _ in 0..<15 {
                 if userStopped { return }
-                let me = Self.computerName
-                reply = await background { Control.send("START by=\(me)", port: port) }
-                if reply != nil { break }
-                try? await Task.sleep(nanoseconds: 1_000_000_000)
+                // Bluetooth may have linked only now, after Mirror was clicked:
+                // then this is the first chance to have the tunnel switched on.
+                if bluetoothLinked && !phoneTunnelOn, await wakePhoneTunnel() { tunnelWokenForSession = true }
+                // A short question first: START itself may rightly take a while,
+                // so waiting on it can't tell a busy phone from an absent one.
+                if await background({ Control.send("STATUS", port: port, timeout: 6) }) != nil {
+                    let me = Self.computerName
+                    reply = await background { Control.send("START by=\(me)", port: port) }
+                    if reply != nil { break }
+                }
+                try? await Task.sleep(nanoseconds: 500_000_000)
             }
             guard let startReply = reply else {
                 stopProcesses()
@@ -681,21 +743,209 @@ final class BridgeController: ObservableObject {
             if forFiles {
                 filesSession = true
                 phase = .idle
-                filesWindow?.model.list(filesWindow?.model.path ?? "")
+                showContents()
+                startWaitingApps()
                 return
             }
-            await startMirroring(port: port)
+            if await startMirroring(port: port) == nil { catchUp() }
         }
     }
 
+    /// Windows opened while mirroring was still connecting have been waiting for it.
+    private func catchUp() {
+        startWaitingApps()
+        showContents()
+    }
+
+    // MARK: - The way to the phone
+
+    /// Starts the tunnel, waking the phone's end first if need be. Returns what went wrong.
+    /// `quiet`: for collecting shared files in the background, without taking
+    /// over the status line.
+    private func openTransport(quiet: Bool = false) async -> String? {
+        guard let dumbpipe = Shell.find("dumbpipe") else {
+            return "Part of Bridge (its tunnel) is missing. Download Bridge again."
+        }
+        // Both ends at once: ours needs a few seconds to get going too.
+        let process = makeTunnelProcess(dumbpipe: dumbpipe)
+        process.terminationHandler = { process in
+            Task { @MainActor in BridgeController.shared.processEnded(process) }
+        }
+        do { try process.run() } catch { return "Couldn't start dumbpipe: \(error.localizedDescription)" }
+        tunnel = process
+        func giveUp(_ why: String) -> String {
+            if tunnel === process { tunnel = nil }
+            process.terminate()
+            return why
+        }
+        // The phone may be sitting in Bluetooth-only mode with its tunnel off.
+        // Ask it to start one rather than failing with "couldn't reach phone".
+        if bluetoothLinked && !phoneTunnelOn {
+            if !reconnecting && !quiet { phase = .working("Waking the phone's tunnel…") }
+            if await !wakePhoneTunnel() {
+                return giveUp("The phone didn't start its tunnel. Turn it on from the phone's screen.")
+            }
+            // We turned it on, so we turn it off again at Disconnect: the
+            // phone goes back to the free Nearby mode it was in.
+            tunnelWokenForSession = true
+            // It says when it has reached a relay (from 0.4.0 on; before, allow 2 s).
+            // Up to 14 s, because finding out that a relay is down takes the phone 12.
+            for _ in 0..<(phoneTunnelReady == nil ? 40 : 280) where phoneTunnelReady != true {
+                try? await Task.sleep(nanoseconds: 50_000_000)
+            }
+        }
+        if userStopped && !quiet { return giveUp("Stopped") }
+        // Calls before our end listens would only fail and wait a second each.
+        let port = localPort
+        for _ in 0..<50 {
+            if await background({ TCPStream.portOpen(port) }) || !process.isRunning { break }
+            try? await Task.sleep(nanoseconds: 100_000_000)
+        }
+        return nil
+    }
+
+    // MARK: - Reconnecting
+
+    /// Mirroring lost the phone and is trying to get it back; the window stays.
+    @Published private(set) var reconnecting = false
+
+    /// The video stopped without anyone asking for it. Keeps the window open
+    /// and tries for two minutes to pick up again. Not when the phone ended it on purpose: "Stop
+    /// mirroring", a banking pause, or USB debugging switched off there.
+    private func connectionLost(_ why: String) {
+        guard isConnected, !reconnecting, !disconnecting, !userStopped, let window = sessionWindow else { return }
+        appendLog("Lost the phone (\(why)); trying to pick up again.")
+        reconnecting = true
+        stopSessionWatchdog()
+        rememberLevel()
+        session?.stop()
+        session = nil
+        window.session = nil
+        window.showReconnecting(true)
+        let port = localPort
+        Task {
+            defer { reconnecting = false }
+            let deadline = Date().addingTimeInterval(120)
+            var fresh = false              // whether the way to the phone was just rebuilt
+            while !userStopped, Date() < deadline {
+                let status = await background { Control.send("STATUS", port: port, timeout: 6) }
+                if userStopped { return }
+                if let status = status {
+                    // Phones before 0.4.0 don't say, so there we end as before.
+                    guard status.contains("stopped=false"), status.contains("adb=true"), !status.contains("paused=true") else {
+                        appendLog("The phone ended the session.")
+                        disconnect()
+                        return
+                    }
+                    let me = Self.computerName
+                    let reply = await background { Control.send("START by=\(me)", port: port, timeout: 30) }
+                    if userStopped { return }
+                    if reply?.hasPrefix("OK") == true, await startMirroring(port: port, in: window) == nil {
+                        if !userStopped { appendLog("Mirroring again.") }
+                        return
+                    }
+                }
+                if userStopped { return }
+                // A tunnel that was just started may still be finding the phone.
+                if fresh, status == nil, tunnel?.isRunning == true {
+                    fresh = false
+                    continue
+                }
+                let old = tunnel
+                tunnel = nil               // first, so processEnded ignores it
+                old?.terminate()
+                try? await Task.sleep(nanoseconds: 1_000_000_000)
+                if userStopped { return }
+                if let problem = await openTransport() {
+                    appendLog(problem)
+                    try? await Task.sleep(nanoseconds: 3_000_000_000)
+                }
+                fresh = true
+            }
+            guard !userStopped else { return }
+            stopProcesses()
+            fail("Lost the connection to the phone.")
+        }
+    }
+
+    /// The same for the files window: a new tunnel under it, and whatever was
+    /// being copied goes on by itself (PhoneFiles.persist keeps asking).
+    private func filesConnectionLost() {
+        guard filesSession, !reconnecting, !disconnecting else { return }
+        appendLog("Phone Files lost the phone; trying to pick up again.")
+        reconnecting = true
+        files.status = "Reconnecting to the phone…"
+        let port = localPort
+        Task {
+            defer { reconnecting = false }
+            let deadline = Date().addingTimeInterval(120)
+            while !userStopped, filesSession, Date() < deadline {
+                if tunnel?.isRunning != true, let problem = await openTransport() { appendLog(problem) }
+                if userStopped { return }
+                let me = Self.computerName
+                let status = await background { Control.send("STATUS", port: port, timeout: 10) }
+                if userStopped { return }
+                if let status = status {
+                    if status.contains("adb=false") || status.contains("paused=true") { break }   // switched off on the phone
+                    let reply = await background { Control.send("START by=\(me)", port: port, timeout: 30) }
+                    if reply?.hasPrefix("OK") == true {
+                        appendLog("Phone Files is back.")
+                        files.status = "Connected again"
+                        return
+                    }
+                }
+                try? await Task.sleep(nanoseconds: 2_000_000_000)
+            }
+            guard !userStopped else { return }
+            stopProcesses()
+            fail("Lost the connection to the phone.")
+        }
+    }
+
+    /// What the last session on this network ended up with. Kept across
+    /// restarts, so a slow link is found out once, not at every start.
+    private var linkKey: String { "link." + Self.networkName }
+    private func rememberLevel() {
+        for s in [session].compactMap({ $0 }) + appWindows.values.compactMap({ $0.session }) {
+            UserDefaults.standard.set([s.slowedTo, Date().timeIntervalSince1970, s.limit?.bits ?? 0, s.limit?.at ?? 0], forKey: linkKey)
+        }
+    }
+    private func rememberedLink() -> (slowedTo: Double, limit: (bits: Double, at: Double)?) {
+        guard let v = UserDefaults.standard.array(forKey: linkKey) as? [Double], v.count == 4,
+              Date().timeIntervalSince1970 - v[1] < 7 * 86400 else { return (0, nil) }
+        return (v[0], v[2] > 0 ? (v[2], v[3]) : nil)
+    }
+
+    /// Tells networks apart without asking for the location permission that
+    /// the Wi-Fi name needs: the first three numbers of this Mac's address.
+    nonisolated static var networkName: String {
+        var list: UnsafeMutablePointer<ifaddrs>?
+        guard getifaddrs(&list) == 0 else { return "unknown" }
+        defer { freeifaddrs(list) }
+        var next = list
+        while let i = next {
+            next = i.pointee.ifa_next
+            guard let address = i.pointee.ifa_addr, address.pointee.sa_family == UInt8(AF_INET),
+                  String(cString: i.pointee.ifa_name).hasPrefix("en") else { continue }
+            let ip = address.withMemoryRebound(to: sockaddr_in.self, capacity: 1) { String(cString: inet_ntoa($0.pointee.sin_addr)) }
+            if !ip.hasPrefix("169.254.") { return ip.split(separator: ".").prefix(3).joined(separator: ".") }
+        }
+        return "unknown"
+    }
+
     /// Step 3: open the video and control streams and show the window. No adb
-    /// involved: the phone's daemon runs scrcpy's server for us.
-    private func startMirroring(port: Int) async {
+    /// involved: the phone's daemon runs scrcpy's server for us. With `in`, the
+    /// video goes into that open window again; then a failure is returned and
+    /// the caller decides, instead of ending the session.
+    @discardableResult
+    private func startMirroring(port: Int, in existing: SessionWindow? = nil) async -> String? {
         do {
-            phase = .working("Starting mirroring...")
-            let window = SessionWindow()
-            let session = Session(port: port, player: window.player)
-            window.session = session
+            if existing == nil { phase = .working("Starting mirroring...") }
+            let window = existing ?? SessionWindow(title: phoneModel.isEmpty ? "Phone" : phoneModel)
+            // An earlier session found out what this link can carry: start
+            // there and work up, instead of stuttering down again.
+            let link = rememberedLink()
+            let session = Session(port: port, player: window.player, slowedTo: link.slowedTo, limit: link.limit)
             // Session logs from its reader threads. The log is @Published, and
             // changing it off the main thread deadlocked SwiftUI against the
             // main thread (the app froze as mirroring started), so hop first.
@@ -704,17 +954,20 @@ final class BridgeController: ObservableObject {
             }
             session.onSize = { [weak window] w, h in window?.apply(videoWidth: w, videoHeight: h) }
             session.onClipboard = { [weak self] text in self?.phoneClipboardChanged(text) }
-            session.onEnd = { [weak self] message in
+            var endedEarly: String?      // it may end before we've finished opening it
+            session.onEnd = { [weak self, weak session] message in
                 guard let self = self, !self.userStopped else { return }
-                self.appendLog("Video stream ended: \(message ?? "")")
-                self.disconnect()
+                guard self.session === session else { endedEarly = message ?? "ended at once"; return }
+                self.connectionLost("video stream ended: \(message ?? "")")
             }
             window.onClose = { [weak self] in
                 guard let self = self, !self.userStopped else { return }
                 self.appendLog("Mirroring window closed.")
-                self.disconnect()
+                self.mirrorWindowClosed()
             }
-            var options = "max_size=\(maxSize) video_bit_rate=\(bitrateMbps)000000"
+            // 60 frames a second: a 120 Hz phone would send 120, which costs
+            // more than twice the data and can hardly be seen.
+            var options = "max_size=\(maxSize) max_fps=60 video_bit_rate=\(Int(bitrateMbps * 1_000_000))"
             if turnScreenOff { options += " power_off_on_close=false" }
             // "playback" capture takes the audio away from the speaker (Android 13+);
             // audio_dup gives it back, i.e. the phone keeps playing too.
@@ -723,35 +976,384 @@ final class BridgeController: ObservableObject {
             let startError: String? = await background {
                 do { try session.start(options: finalOptions); return nil } catch { return error.localizedDescription }
             }
+            if userStopped { session.stop(); return "Stopped" }
             if let startError = startError {
+                session.stop()
+                if existing != nil { return startError }
                 stopProcesses()
                 fail("Couldn't start mirroring: \(startError)")
-                return
+                return startError
             }
+            window.session = session
             if turnScreenOff { session.send(ScrcpyProtocol.displayPower(on: false)) }
             self.session = session
             self.sessionWindow = window
+            startMirrorLimit()
             startClipboardWatch()
+            clipboardImages.start(port: port)
             startSessionWatchdog()
             if bluetoothLinked { bluetoothLink.requestStatus() } else { refreshPhoneStatus() }
             // Show in the Dock and ⌘-Tab while the phone window is open.
-            NSApp.setActivationPolicy(.regular)
-            NSApp.activate(ignoringOtherApps: true)
-            window.makeKeyAndOrderFront(nil)
+            // Not when picking up again: that shouldn't jump in front of other work.
+            if existing == nil {
+                NSApp.setActivationPolicy(.regular)
+                NSApp.activate(ignoringOtherApps: true)
+                window.makeKeyAndOrderFront(nil)
+            }
+            window.showReconnecting(false)
             phase = .connected
+            if let why = endedEarly, existing == nil { connectionLost("video stream ended: \(why)") }
+            if let id = openWhenMirroring { openWhenMirroring = nil; openOnPhone(id: id) }
+            return endedEarly
         }
     }
 
-    // MARK: - Codes
+    // MARK: - Files shared from the phone
 
-    private var codesWindow: CodesWindow?
+    private var collecting = false
+    private var collectAgain = false
 
-    /// Recent codes from texts and email, and Authenticator's, read on request.
-    func openCodes() {
-        let window = codesWindow ?? CodesWindow()
-        codesWindow = window
-        window.show()
+    /// "Share › Bridge" on the phone: fetch what's waiting into Downloads.
+    /// Uses the session's tunnel if there is one, else opens one just for this
+    /// and puts the phone back to Nearby afterwards.
+    func collectShared() {
+        guard isPaired else { return }
+        guard !collecting else { collectAgain = true; return }
+        collecting = true
+        let port = localPort, me = Self.computerName
+        Task {
+            defer {
+                collecting = false
+                if collectAgain { collectAgain = false; collectShared() }
+            }
+            var mine: Process?
+            if tunnel?.isRunning != true, !isBusy {
+                notice = "Getting files from your phone…"
+                if let problem = await openTransport(quiet: true) { notice = "Couldn't get the shared files: \(problem)"; return }
+                mine = tunnel
+            }
+            var waiting: [PhoneFiles.Shared]?
+            for _ in 0..<15 where waiting == nil {
+                waiting = await background { try? PhoneFiles.shared(port: port, computer: me) }
+                if waiting == nil { try? await Task.sleep(nanoseconds: 2_000_000_000) }
+            }
+            var saved: [URL] = [], problem: String? = waiting == nil ? "the phone didn't answer" : nil
+            let list = waiting ?? []
+            let job = Transfers.shared.add("Receiving", count: list.count, bytes: list.reduce(0) { $0 + $1.size })
+            defer { Transfers.shared.remove(job) }
+            for file in list {
+                let number = PhoneFiles.newJob()
+                let result: Result<URL, Error> = await withCheckedContinuation { done in
+                    PhoneFiles.queue.async {
+                        done.resume(returning: Result {
+                            try PhoneFiles.begin(number)
+                            job.start(file.name, size: file.size)
+                            defer { job.finish(size: file.size) }
+                            return try PhoneFiles.collect(port: port, file, progress: job.progress)
+                        })
+                    }
+                }
+                switch result {
+                case .success(let url): saved.append(url)
+                case .failure(let error): problem = error.localizedDescription
+                }
+            }
+            if let first = saved.first {
+                let what = saved.count == 1 ? first.lastPathComponent : "\(saved.count) files"
+                notice = "Saved \(what) to Downloads"
+                NotificationBridge.post(app: "Bridge", title: "From your phone", body: "\(what) saved to Downloads")
+            }
+            if let problem = problem {
+                notice = "Couldn't get everything your phone shared: \(problem)"
+                appendLog("Shared files: \(problem)")
+            }
+            // Only our own tunnel, and only if no session has started using it since.
+            if let mine = mine, tunnel === mine, !isConnected, !filesSession, !isBusy {
+                tunnel = nil
+                mine.terminate()
+                if tunnelWokenForSession { tunnelWokenForSession = false; bluetoothLink.setPhoneTunnel(false) }
+            }
+        }
     }
+
+    // MARK: - Opening a notification
+
+    /// A notification clicked before the phone window was up.
+    private var openWhenMirroring: Int?
+
+    /// Shows the phone and opens what the notification is about.
+    func openOnPhone(id: Int) {
+        guard isPaired else { return }
+        guard isConnected, !reconnecting else {
+            openWhenMirroring = id
+            connect()
+            return
+        }
+        NSApp.activate(ignoringOtherApps: true)
+        sessionWindow?.makeKeyAndOrderFront(nil)
+        let port = localPort
+        Task {
+            let reply = await background { Control.send("OPEN \(id)", port: port, timeout: 10) }
+            if reply?.hasPrefix("OK") != true { appendLog("Couldn't open that notification: \(reply ?? "no answer")", source: "phone") }
+        }
+    }
+
+    /// ⌘V in the phone window: puts the Mac's clipboard on the phone and pastes
+    /// it, in one message, so a quick copy-and-paste can't paste the old text.
+    func pasteIntoPhone(_ window: SessionWindow) {
+        guard let session = window.session else { return }
+        if syncClipboard, NSPasteboard.general.string(forType: .string) == nil,
+           let image = ClipboardImages.onPasteboard() {
+            pasteImage(image, into: window)
+            return
+        }
+        guard syncClipboard, let text = NSPasteboard.general.string(forType: .string), !text.isEmpty else {
+            window.pressKey(AndroidKey.paste)   // whatever the phone itself has
+            return
+        }
+        lastSyncedText = text
+        lastChangeCount = NSPasteboard.general.changeCount
+        session.send(ScrcpyProtocol.clipboard(text, paste: true))
+    }
+
+    /// A copied picture. It's only sent when it's pasted: pictures are big, and
+    /// most of what gets copied on a Mac was never meant for the phone.
+    private func pasteImage(_ image: ClipboardImages.Picture, into window: SessionWindow) {
+        let port = localPort, count = NSPasteboard.general.changeCount
+        if imageOnPhone == count { window.pressKey(AndroidKey.paste); return }     // pasted before
+        window.showNote("Sending the picture…")
+        Task {
+            let problem = await background { ClipboardImages.send(image, port: port) }
+            window.showNote(problem.map { "Couldn't send the picture: \($0)" }, for: 4)
+            if let problem = problem { appendLog("Picture not pasted: \(problem)"); return }
+            imageOnPhone = count
+            window.pressKey(AndroidKey.paste)
+        }
+    }
+    /// The Mac clipboard (its change count) whose picture the phone has now.
+    private var imageOnPhone = -1
+    private lazy var clipboardImages = ClipboardImages { [weak self] data, png in
+        guard let self = self, self.syncClipboard else { return }
+        let pb = NSPasteboard.general
+        pb.clearContents()
+        pb.setData(data, forType: png ? .png : NSPasteboard.PasteboardType("public.jpeg"))
+        if !png, let tiff = NSImage(data: data)?.tiffRepresentation { pb.setData(tiff, forType: .tiff) }   // for apps that don't take JPEG
+        self.lastChangeCount = pb.changeCount
+        self.imageOnPhone = pb.changeCount           // it's on the phone's clipboard already
+        self.appendLog("Picture copied on the phone: \(PhoneFiles.humanSize(UInt64(data.count)))")
+    }
+
+    // MARK: - One app in its own window
+
+    @Published private(set) var appWindows: [String: SessionWindow] = [:]
+    var openAppPackages: Set<String> { Set(appWindows.keys) }
+    private var waitingApps: [(package: String, name: String)] = []
+    // MARK: The phone's window (Apps, Files, Auth Codes)
+
+    private(set) lazy var files: PhoneFilesModel = {
+        let model = PhoneFilesModel(port: localPort)
+        model.onIdle = { [weak self] in Task { @MainActor in self?.endIfUnused() } }
+        return model
+    }()
+    private lazy var apps = PhoneAppsModel(port: localPort)
+    private lazy var phoneWindowModel: PhoneWindowModel = {
+        let model = PhoneWindowModel()
+        model.onSection = { [weak self] section in Task { @MainActor in self?.sectionShown(section) } }
+        return model
+    }()
+    private var phoneWindow: PhoneWindow?
+    /// Closes the menu; set by whoever shows it.
+    var onWindowOpened: (() -> Void)?
+
+    func openApps() { openPhoneWindow(.apps) }
+    func openCodes() { openPhoneWindow(.codes) }
+    /// Browse the phone's shared storage; drop files on it to send them.
+    func openPhoneFiles() { openPhoneWindow(.files) }
+
+    private func openPhoneWindow(_ section: PhoneWindowModel.Section) {
+        guard isPaired else { return }
+        let window = phoneWindow ?? PhoneWindow(model: phoneWindowModel, files: files, apps: apps)
+        phoneWindow = window
+        window.onClose = { [weak self] in self?.endIfUnused() }
+        if !window.isVisible, !window.isMiniaturized { files.stale = true }
+        let same = phoneWindowModel.section == section
+        phoneWindowModel.section = section
+        onWindowOpened?()
+        NSApp.setActivationPolicy(.regular)
+        NSApp.activate(ignoringOtherApps: true)
+        window.makeKeyAndOrderFront(nil)
+        if same { sectionShown(section) }
+    }
+
+    /// Apps and Files need the phone: bring up the way to it, or fill the page.
+    private func sectionShown(_ section: PhoneWindowModel.Section) {
+        guard phoneWindow?.isVisible == true, section.needsPhone else { return }
+        if section == .apps { apps.opened() }
+        if isConnected || filesSession { showContents() } else if !isBusy { connect(forFiles: true) }
+    }
+
+    /// The way to the phone is there: fill whichever page is showing.
+    private func showContents() {
+        guard phoneWindow?.isVisible == true else { return }
+        switch phoneWindowModel.section {
+        case .apps: apps.refresh()
+        case .files: if files.stale || files.entries.isEmpty || files.path.isEmpty { files.list(files.path) }
+        case .codes: break
+        }
+    }
+
+    /// Nothing left that needs the phone? Then let it go. A transfer still
+    /// running finishes first.
+    private func endIfUnused() {
+        guard filesSession, !isConnected, !disconnecting, !isBusy, appWindows.isEmpty, waitingApps.isEmpty,
+              phoneWindow?.isVisible != true, !Transfers.shared.busy else { return }
+        disconnect()
+    }
+
+    /// Opens `package` on a screen of its own on the phone, shown in its own
+    /// window. The phone's own screen isn't touched, and may stay locked.
+    func openApp(package: String, name: String) {
+        guard isPaired else { return }
+        if !disconnecting, let open = appWindows[package] { NSApp.activate(ignoringOtherApps: true); open.makeKeyAndOrderFront(nil); return }
+        guard !waitingApps.contains(where: { $0.package == package }) else { return }
+        // The phone holds to this as well, for all computers together.
+        guard appWindows.count + waitingApps.count < Self.maxAppWindows else {
+            apps.problem = Self.tooManyApps(name)
+            return
+        }
+        waitingApps.append((package, name))
+        apps.problem = nil
+        if isConnected || filesSession, !disconnecting { startWaitingApps(); return }
+        apps.status = "Connecting to your phone…"
+        if !isBusy { connect(forFiles: true) }        // busy: it opens as soon as that's done
+    }
+
+    private static let maxAppWindows = 2
+    private static func tooManyApps(_ name: String) -> String { "Two apps are open already. Close one to open \(name)." }
+
+    private func startWaitingApps() {
+        apps.refresh()
+        let list = waitingApps
+        waitingApps = []
+        for app in list {
+            let window = SessionWindow(app: app.package, title: app.name)
+            appWindows[app.package] = window
+            startMirrorLimit()
+            window.onClose = { [weak self, weak window] in
+                self?.rememberLevel()
+                window?.session?.stop()
+                window?.session = nil
+                self?.appWindows[app.package] = nil
+                self?.apps.problem = nil           // "two are open already" no longer holds
+                // On purpose, so the phone needn't keep the app open for us.
+                if let port = self?.localPort { Task.detached { _ = Control.send("CLOSEAPP \(app.package)", port: port, timeout: 10) } }
+                self?.endIfUnused()
+            }
+            apps.status = "Opening \(app.name)…"
+            Task {
+                let problem = await startAppStream(app.package, in: window)
+                apps.status = nil
+                guard let problem = problem else {
+                    NSApp.setActivationPolicy(.regular)
+                    NSApp.activate(ignoringOtherApps: true)
+                    window.makeKeyAndOrderFront(nil)
+                    return
+                }
+                appendLog("Couldn't open \(app.name): \(problem)")
+                guard problem != "Closed" else { return }        // you closed it, or the Mac locked
+                apps.problem = problem.contains("phone locked")
+                    ? "Couldn't open \(app.name): unlock your phone first. To skip that, turn on \"Open apps while locked\" in Bridge on the phone."
+                    : problem.contains("apps are open already") ? Self.tooManyApps(app.name)
+                    : "Couldn't open \(app.name): \(problem)"
+                window.onClose = nil
+                appWindows[app.package] = nil
+            }
+        }
+    }
+
+    private func startAppStream(_ package: String, in window: SessionWindow) async -> String? {
+        let link = rememberedLink()
+        let session = Session(port: localPort, player: window.player, slowedTo: link.slowedTo, limit: link.limit, app: package)
+        session.onLog = { [weak self] line in DispatchQueue.main.async { self?.appendLog(line, source: "app") } }
+        session.onSize = { [weak window] w, h in window?.apply(videoWidth: w, videoHeight: h) }
+        session.onClipboard = { [weak self] text in self?.phoneClipboardChanged(text) }
+        session.onEnd = { [weak self, weak window, weak session] why in
+            guard let self = self, let window = window, window.session === session else { return }
+            self.appStreamLost(package, window, why ?? "")
+        }
+        // Its own screen, sized like a small phone. No launcher on it, and the
+        // keyboard on it rather than on the phone's own screen.
+        let options = "max_size=1280 max_fps=30 video_bit_rate=\(Int(bitrateMbps * 1_000_000)) audio=false new_display=720x1280/280"
+            + " vd_system_decorations=false display_ime_policy=local bridge_app=\(package)"
+        let problem: String? = await background {
+            do { try session.start(options: options); return nil } catch { return error.localizedDescription }
+        }
+        if let problem = problem { session.stop(); return problem }
+        guard appWindows[package] === window else { session.stop(); return "Closed" }
+        window.session = session
+        window.showReconnecting(false)
+        startClipboardWatch()
+        clipboardImages.start(port: localPort)
+        if sessionWatchdog == nil { startSessionWatchdog() }
+        return nil
+    }
+
+    /// Like connectionLost, for one app's window. Whoever owns the tunnel
+    /// rebuilds it (mirroring or the files session); this waits and starts again.
+    private func appStreamLost(_ package: String, _ window: SessionWindow, _ why: String) {
+        rememberLevel()
+        appendLog("\(window.title) lost the phone (\(why)); trying to pick up again.")
+        window.session?.stop()
+        window.session = nil
+        window.showReconnecting(true)
+        let port = localPort
+        Task {
+            let deadline = Date().addingTimeInterval(120)
+            var silent = 0
+            while appWindows[package] === window, !userStopped, Date() < deadline {
+                if !reconnecting, tunnel?.isRunning == true {
+                    let status = await background { Control.send("STATUS", port: port, timeout: 6) }
+                    if let s = status, s.contains("stopped=true") || s.contains("adb=false") || s.contains("paused=true") { break }
+                    if status != nil {
+                        silent = 0
+                        // Closed itself, or opened on the phone: that's no lost connection.
+                        // (A phone app that doesn't know the question says ERR.)
+                        if await background({ Control.send("APPLEFT \(package)", port: port, timeout: 6) }) == "OK yes" { break }
+                        guard appWindows[package] === window else { return }
+                        guard let problem = await startAppStream(package, in: window) else { return }
+                        if problem.contains("phone locked") || problem.contains("apps are open already") { break }
+                    } else {
+                        silent += 1
+                        // Ours runs but reaches nobody: end it, and its owner starts a new one.
+                        if silent >= 2, !reconnecting { silent = 0; tunnel?.terminate() }
+                    }
+                }
+                try? await Task.sleep(nanoseconds: 1_000_000_000)
+            }
+            guard appWindows[package] === window else { return }
+            appendLog("\(window.title): it closed on the phone, or the phone stayed away.")
+            window.close()
+        }
+    }
+
+    /// The menu's Stop Mirroring: the same as closing the phone's picture.
+    func stopMirroring() { if let window = sessionWindow { window.close() } else { disconnect() } }
+
+    /// The picture's window closed. Apps in their own windows stay, and so does the Files page.
+    private func mirrorWindowClosed() {
+        let used = !appWindows.isEmpty || Transfers.shared.busy
+            || (phoneWindow?.isVisible == true && phoneWindowModel.section.needsPhone)
+        guard used, !reconnecting else { disconnect(); return }
+        rememberLevel()
+        session?.stop()
+        session = nil
+        sessionWindow = nil
+        filesSession = true
+        phase = .idle
+        startClipboardWatch()
+    }
+
+    // MARK: - Codes
 
     /// Asks the phone for Authenticator's codes: over Bluetooth when it's
     /// linked, else over a tunnel that's already up. False if neither.
@@ -770,35 +1372,6 @@ final class BridgeController: ObservableObject {
         return true
     }
 
-    // MARK: - Phone files
-
-    private var filesWindow: PhoneFilesWindow?
-
-    /// Browse the phone's shared storage. Without a mirroring session it
-    /// brings the tunnel and helper up just for this window, and closing the
-    /// window ends that again.
-    func openPhoneFiles() {
-        guard isPaired else { return }
-        let window = filesWindow ?? PhoneFilesWindow(port: localPort)
-        filesWindow = window
-        window.onClose = { [weak self] in
-            guard let self = self, self.filesSession, !self.isConnected, !self.disconnecting else { return }
-            self.appendLog("Files window closed; ending the files session.")
-            self.disconnect()
-        }
-        NSApp.setActivationPolicy(.regular)
-        NSApp.activate(ignoringOtherApps: true)
-        window.makeKeyAndOrderFront(nil)
-        if isConnected || filesSession {
-            window.model.list(window.model.path)
-        } else if !isBusy {
-            window.model.status = "Connecting to the phone…"
-            connect(forFiles: true)
-        }
-    }
-
-    // MARK: - Disconnect
-
     // MARK: - Session liveness
 
     private var sessionWatchdog: Timer?
@@ -812,18 +1385,25 @@ final class BridgeController: ObservableObject {
         stopSessionWatchdog()
         missedPings = 0
         let port = localPort
-        sessionWatchdog = Timer.scheduledTimer(withTimeInterval: 15, repeats: true) { [weak self] _ in
+        sessionWatchdog = Timer.scheduledTimer(withTimeInterval: 10, repeats: true) { [weak self] _ in
             Task { @MainActor in
-                guard let self = self, self.isConnected else { return }
+                guard let self = self, self.isConnected || !self.appWindows.isEmpty, !self.reconnecting else { return }
                 let reply = await self.background { Control.send("STATUS", port: port, timeout: 6) }
-                if reply == nil && !PhoneFiles.transferMoving {
+                // Video still coming in counts too: on a slow link it can fill
+                // the way so well that the answer doesn't make it in time.
+                let sessions = [self.session].compactMap { $0 } + self.appWindows.values.compactMap { $0.session }
+                let watching = sessions.contains { Date().timeIntervalSince($0.lastArrival) < 12 }
+                if reply == nil && !PhoneFiles.transferMoving && !watching {
                     self.missedPings += 1
                     if self.missedPings >= 2 {
-                        self.appendLog("The phone stopped answering; ending the session.")
-                        self.disconnect()
+                        self.missedPings = 0
+                        if self.isConnected { self.connectionLost("it stopped answering") }
+                        else { self.tunnel?.terminate() }     // filesConnectionLost starts a new one
                     }
                 } else {
                     self.missedPings = 0
+                    // Shared while out of Bluetooth range, but mirroring reaches it.
+                    if let r = reply, r.contains(" shared="), !r.contains(" shared=0") { self.collectShared() }
                 }
             }
         }
@@ -850,8 +1430,8 @@ final class BridgeController: ObservableObject {
         guard bluetoothLinked, !phoneTunnelOn else { return phoneTunnelOn }
         appendLog("Asking the phone to start its tunnel…", source: "bluetooth")
         bluetoothLink.setPhoneTunnel(true)
-        for _ in 0..<30 {
-            try? await Task.sleep(nanoseconds: 500_000_000)
+        for _ in 0..<150 {
+            try? await Task.sleep(nanoseconds: 100_000_000)
             if phoneTunnelOn { return true }
         }
         return phoneTunnelOn
@@ -927,6 +1507,13 @@ final class BridgeController: ObservableObject {
             case .working: return "checkmark.circle.fill"
             case .limited: return "exclamationmark.circle.fill"
             case .off: return "circle.dotted"
+            }
+        }
+        var color: Color {
+            switch self {
+            case .working: return .green
+            case .limited: return .yellow
+            case .off: return .secondary
             }
         }
         var detail: String {
@@ -1048,9 +1635,11 @@ final class BridgeController: ObservableObject {
             bluetoothLinked = false
             phoneTunnelOn = false; phoneDaemonAlive = false
             media = [:]; mediaArt = nil
-            phoneBattery = nil; phoneModel = ""; phoneMode = ""; phoneNetwork = ""
+            phoneBattery = nil; phoneMode = ""; phoneNetwork = ""
             phoneVersion = ""; phoneUpdate = "none"; phoneIssues = []; phoneKeyExpiresAt = 0; phoneKeyRenew = "none"
             iconsRequested.removeAll()
+            PhonePicture.shared.forget()
+            phoneModel = ""
         }
         linkCredentials = credentials
         bluetoothLink.onStateChange = { [weak self] state in
@@ -1095,6 +1684,10 @@ final class BridgeController: ObservableObject {
                 }
             }
         }
+        bluetoothLink.onShared = { [weak self] _ in Task { @MainActor in self?.collectShared() } }
+        bluetoothLink.onWallpaper = { text in
+            Task { @MainActor in PhonePicture.shared.receive(text) }
+        }
         bluetoothLink.onCodes = { text in
             Task { @MainActor in PhoneCodes.shared.receive(text) }
         }
@@ -1113,6 +1706,7 @@ final class BridgeController: ObservableObject {
                 let tunnel = fields["tunnel"] == "1"
                 self.phoneDaemonAlive = daemon
                 self.phoneTunnelOn = tunnel
+                self.phoneTunnelReady = fields["ready"].map { $0 == "1" }
                 if let paused = fields["paused"] { self.phonePausedForBanking = paused == "1" }
                 if let b = fields["battery"].flatMap(Int.init), b >= 0 { self.phoneBattery = b }
                 self.phoneCharging = fields["charging"] == "1"
@@ -1131,6 +1725,13 @@ final class BridgeController: ObservableObject {
                 if let exp = fields["keyexp"].flatMap(Double.init) { self.phoneKeyExpiresAt = exp / 1000 }
                 if let renew = fields["keyrenew"] { self.phoneKeyRenew = renew }
                 if let codes = fields["codes"] { PhoneCodes.shared.sharing = codes == "1" }
+                self.phoneAppsWhileLocked = fields["applock"].map { $0 == "1" }
+                // Another wallpaper than the one shown here. Its helper reads it,
+                // so without the helper there's no point asking yet.
+                if let wall = fields["wall"], wall != PhonePicture.shared.id, daemon, Date().timeIntervalSince(self.wallpaperAskedAt) > 45 {
+                    self.wallpaperAskedAt = Date()
+                    self.bluetoothLink.phoneCommand("wallpaper")
+                }
                 if let keep = fields["keep"] {
                     self.reconcileKeepReady(phoneValue: keep == "1",
                                             phoneChangedAt: Double(fields["keepAt"] ?? "0") ?? 0)
@@ -1234,7 +1835,7 @@ final class BridgeController: ObservableObject {
         case "busy": return "Renewing on the phone…"
         case "ok": return "Renewed just now."
         case "nowifi": return "Couldn't renew: the phone needs to be on Wi-Fi."
-        case "refused": return "Couldn't renew: Android no longer trusts Bridge. Set up over USB again."
+        case "refused": return "Couldn't renew: Android no longer trusts Bridge. Set Up Over USB again."
         case "failed": return "Couldn't renew. If the phone asks to allow wireless debugging on this network, allow it and try again."
         default: return nil
         }
@@ -1323,7 +1924,9 @@ final class BridgeController: ObservableObject {
     @Published var phoneBattery: Int?
     @Published var phoneCharging = false
     @Published var phoneNetwork = ""
-    @Published var phoneModel = ""
+    @Published var phoneModel = UserDefaults.standard.string(forKey: "phoneModel") ?? "" {
+        didSet { UserDefaults.standard.set(phoneModel, forKey: "phoneModel") }     // known at the next start too
+    }
     /// Now Playing fields from the phone, and when they arrived (the position
     /// is extrapolated from then).
     @Published var media: [String: String] = [:]
@@ -1332,6 +1935,93 @@ final class BridgeController: ObservableObject {
     private var artByKey: [String: NSImage] = [:]
     /// "nearby" or "anywhere": the mode chosen on the phone.
     @Published var phoneMode = ""
+    /// The phone's "Open apps while locked"; nil from a phone app before 0.4.0.
+    @Published var phoneAppsWhileLocked: Bool?
+    private var wallpaperAskedAt = Date.distantPast
+
+    // MARK: - What the menu and the phone's window say
+
+    var phoneName: String { phoneModel.isEmpty ? (isPaired ? "Your Phone" : "No Phone Yet") : phoneModel }
+    /// Within reach right now, one way or another.
+    var isReachable: Bool { bluetoothLinked || isConnected || filesSession }
+
+    /// How things stand, in a word or two.
+    var statusWord: String {
+        if reconnecting { return "Reconnecting" }
+        if isConnected { return "Mirroring" }
+        if !isPaired { return "Not set up" }
+        if phonePausedForBanking { return "Paused" }
+        if bluetoothLinked { return anywhereMode ? "Anywhere" : "Nearby" }
+        if filesSession { return "Connected" }
+        guard useBluetooth else { return "Bluetooth link is off" }
+        switch bluetoothState {
+        case .off: return "Bluetooth is off"
+        case .unauthorized: return "Bluetooth isn't allowed"
+        case .searching, .linked: return "Looking for your phone"
+        }
+    }
+
+    /// What to do while the phone isn't linked over Bluetooth; nil when it is.
+    var reachHint: String? {
+        if bluetoothLinked || isConnected || filesSession { return nil }
+        if useBluetooth, bluetoothState == .unauthorized { return "Allow Bridge under Privacy & Security › Bluetooth in System Settings." }
+        if useBluetooth, bluetoothState == .off { return "Turn it on for notifications and the clipboard." }
+        return "You can still mirror it if it's in Anywhere mode."
+    }
+
+    var anywhereMode: Bool { phoneMode == "anywhere" || (phoneAppsWhileLocked == nil && phoneTunnelOn) }
+
+    /// The menu's switch: the mode itself, as if chosen on the phone.
+    func setAnywhereMode(_ on: Bool) {
+        guard bluetoothLinked else { return }
+        // A phone app before 0.4.0 only knows its tunnel.
+        guard phoneAppsWhileLocked != nil else { if on != phoneTunnelOn { togglePhoneTunnel() }; return }
+        phoneMode = on ? "anywhere" : "nearby"      // the phone's next status confirms it
+        bluetoothLink.phoneCommand("mode \(phoneMode)")
+        appendLog("Asked the phone to switch to \(on ? "Anywhere" : "Nearby").", source: "phone")
+    }
+
+    /// Pause for Banking, or the end of it.
+    func togglePause() {
+        let pause = !phonePausedForBanking
+        if bluetoothLinked, phoneAppsWhileLocked != nil {
+            bluetoothLink.phoneCommand(pause ? "pause" : "resume")
+            phonePausedForBanking = pause
+        } else {
+            sendCommand(pause ? "PAUSE 15" : "RESUME", label: pause ? "Pausing the phone…" : "Resuming…")
+        }
+    }
+
+    /// Opens Settings, on `tab` when given.
+    func openSettings(tab: String?) {
+        if let tab = tab { settingsTab = tab }
+        onWindowOpened?()
+        NSApp.setActivationPolicy(.regular)
+        NSApp.activate(ignoringOtherApps: true)
+        // Through the app menu's own "Settings…" item. The SwiftUI way needs
+        // macOS 14, and the actions behind it are refused since then.
+        if let menu = NSApp.mainMenu?.items.first?.submenu,
+           let item = menu.items.firstIndex(where: { $0.keyEquivalent == "," }) {
+            menu.performActionForItem(at: item)
+            return
+        }
+        for name in ["showSettingsWindow:", "showPreferencesWindow:"] {
+            if NSApp.sendAction(Selector((name)), to: nil, from: nil) { return }
+        }
+    }
+
+    private var setupWindow: SetupWindow?
+
+    /// Set Up Over USB, step by step.
+    func openSetup() {
+        let window = setupWindow ?? SetupWindow()
+        setupWindow = window
+        onWindowOpened?()
+        NSApp.setActivationPolicy(.regular)
+        NSApp.activate(ignoringOtherApps: true)
+        window.makeKeyAndOrderFront(nil)
+        window.model.start()
+    }
 
     func mediaCommand(_ command: String) {
         guard bluetoothLinked else {
@@ -1391,7 +2081,7 @@ final class BridgeController: ObservableObject {
     /// otherwise Bluetooth. Runs whenever either of those exists.
     func startClipboardWatch() {
         stopClipboardWatch()
-        guard syncClipboard, isConnected || bluetoothLinked else { return }
+        guard syncClipboard, isConnected || bluetoothLinked || !appWindows.isEmpty else { return }
         lastChangeCount = NSPasteboard.general.changeCount
         clipboardTimer = Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) { [weak self] _ in
             guard let self = self else { return }
@@ -1400,7 +2090,7 @@ final class BridgeController: ObservableObject {
             self.lastChangeCount = pb.changeCount
             guard let text = pb.string(forType: .string), text != self.lastSyncedText else { return }
             self.lastSyncedText = text
-            if let session = self.session {
+            if let session = self.session ?? self.appWindows.values.lazy.compactMap({ $0.session }).first {
                 session.send(ScrcpyProtocol.clipboard(text))
             } else if self.bluetoothLinked {
                 self.bluetoothLink.sendClipboard(text)
@@ -1429,7 +2119,9 @@ final class BridgeController: ObservableObject {
         let wokeTunnel = tunnelWokenForSession     // read now: the Task below runs later
         tunnelWokenForSession = false
         userStopped = true
+        waitingApps = []
         stopSessionWatchdog()
+        rememberLevel()
         session?.stop()
 
         let port = localPort
@@ -1470,14 +2162,21 @@ final class BridgeController: ObservableObject {
                           source: "phone")
             }
 
+            let next = waitingApps             // picked while this was ending
             stopProcesses()
             filesSession = false
             phase = .idle
             disconnecting = false
+            if !next.isEmpty {
+                waitingApps = next
+                NSApp.setActivationPolicy(.regular)
+                connect(forFiles: true)
+                return
+            }
             if syncClipboard && !keepReady {
                 // Locking down kills the helper that reads the phone's clipboard,
                 // so copying *on the phone* stops reaching the Mac by itself.
-                notice = "Phone locked down. Copying on the phone now needs its \"Send clipboard\" tile; turn on \"Keep the phone ready\" to keep it automatic."
+                notice = "USB debugging is off, so what you copy on the phone needs its “Send clipboard” tile."
             }
             self.startClipboardWatch()         // Bluetooth may still be carrying it
             self.updateBackgroundClipboard()   // resume background sync if enabled
@@ -1537,13 +2236,13 @@ final class BridgeController: ObservableObject {
         session = nil
         if let w = sessionWindow { sessionWindow = nil; w.onClose = nil; w.close() }
         filesSession = false
-        filesWindow?.close()   // it needs the session's tunnel
-        NSApp.setActivationPolicy(.accessory)   // back to menu-bar only
+        clipboardImages.stop()
+        waitingApps = []
+        for w in appWindows.values { w.onClose = nil; w.session?.stop(); w.session = nil; w.close() }
+        appWindows = [:]
+        // Back to menu-bar only, unless a window is still open.
+        if !NSApp.windows.contains(where: { $0.isVisible && $0.styleMask.contains(.titled) }) { NSApp.setActivationPolicy(.accessory) }
         if let m = oldMirror, m.isRunning { m.terminate() }
-        if let adb = Shell.find("adb") {
-            let serial = self.serial
-            DispatchQueue.global().async { _ = Shell.run(adb, ["disconnect", serial], timeout: 5) }
-        }
         if let t = oldTunnel, t.isRunning { t.terminate() }
     }
 
@@ -1556,10 +2255,10 @@ final class BridgeController: ObservableObject {
             }
         } else if process === tunnel {
             tunnel = nil
-            if !userStopped, isConnected || filesSession {
-                filesSession = false
-                stopProcesses()
-                fail("Lost the connection to the phone.")
+            if !userStopped, isConnected {
+                connectionLost("the tunnel stopped")
+            } else if !userStopped, filesSession {
+                filesConnectionLost()
             }
         }
     }

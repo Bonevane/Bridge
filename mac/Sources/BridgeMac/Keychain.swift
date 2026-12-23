@@ -14,6 +14,11 @@ import Security
 /// Both live in **one** keychain item (a small JSON blob), because macOS asks
 /// for permission per item: two items meant two "Bridge wants to use your
 /// keychain" dialogs after every rebuild.
+///
+/// The entry belongs to `bridge-keychain`, a small program in the bundle that
+/// is the same file in every version, so updates don't make macOS ask again
+/// (mac/keeper/keeper.c says why). Builds signed with another certificate, or
+/// none, can't use it and keep an entry of their own, as before 0.4.0.
 enum Keychain {
     private static let service = "com.bonevane.bridge.mac"
     private static let account = "credentials"
@@ -34,7 +39,43 @@ enum Keychain {
 
     // MARK: - Storage
 
+    private static let keeper = Bundle.main.bundleURL.appendingPathComponent("Contents/MacOS/bridge-keychain")
+    /// Whether the keeper answers to this build. Decided by the first call.
+    private static var keeperWorks = true
+
+    /// The keeper's exit code (see keeper.c) and what it printed.
+    private static func askKeeper(_ command: String, input: Data? = nil) -> (code: Int32, data: Data) {
+        guard keeperWorks, FileManager.default.isExecutableFile(atPath: keeper.path) else { return (2, Data()) }
+        let p = Process(), output = Pipe(), stdin = Pipe()
+        p.executableURL = keeper
+        p.arguments = [command]
+        p.standardOutput = output
+        p.standardInput = stdin
+        p.standardError = FileHandle.nullDevice
+        do { try p.run() } catch { return (2, Data()) }
+        if let input = input { try? stdin.fileHandleForWriting.write(contentsOf: input) }
+        try? stdin.fileHandleForWriting.close()
+        let data = output.fileHandleForReading.readDataToEndOfFile()
+        p.waitUntilExit()
+        if p.terminationReason != .exit { return (3, Data()) }
+        if p.terminationStatus == 2 { keeperWorks = false }
+        return (p.terminationStatus, data)
+    }
+
     private static func load() -> [String: String] {
+        let kept = askKeeper("get")
+        if kept.code == 0, let dict = try? JSONSerialization.jsonObject(with: kept.data) as? [String: String] { return dict }
+        let old = loadOwn()
+        // The first start of 0.4.0: hand it to the keeper. That was the last
+        // time macOS had to ask. The old entry stays until something changes,
+        // for the case that this update is undone.
+        if kept.code == 1, !old.isEmpty, let data = try? JSONSerialization.data(withJSONObject: old) {
+            _ = askKeeper("set", input: data)
+        }
+        return old
+    }
+
+    private static func loadOwn() -> [String: String] {
         if let data = read(account: account),
            let dict = try? JSONSerialization.jsonObject(with: data) as? [String: String] {
             return dict
@@ -54,6 +95,12 @@ enum Keychain {
     private static func store(_ dict: [String: String]) {
         let base = query(account: account)
         let live = dict.filter { !$0.value.isEmpty }
+        let kept = live.isEmpty ? askKeeper("delete").code
+            : askKeeper("set", input: (try? JSONSerialization.data(withJSONObject: live)) ?? Data()).code
+        if kept == 0 || (live.isEmpty && kept == 1) {
+            SecItemDelete(base as CFDictionary)          // the one from before 0.4.0
+            return
+        }
         if live.isEmpty {
             SecItemDelete(base as CFDictionary)
             return

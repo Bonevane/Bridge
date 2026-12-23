@@ -14,10 +14,15 @@ import android.provider.Settings
  * app lists them with their current state and a button that goes straight there.
  */
 data class Access(
+    /** Stable key, for remembering that its settings screen was opened. */
+    val id: String,
     val name: String,
+    /** What it's for, in a few words. */
     val why: String,
+    /** What happens without it, in a few words. */
+    val without: String,
     val granted: Boolean,
-    /** Null when the user can't act on it directly (see [Access.secureSettings]). */
+    /** The screen that grants it. */
     val intent: Intent?,
     /** True when a runtime permission prompt is the right way to ask. */
     val runtimePermissions: List<String> = emptyList(),
@@ -26,19 +31,20 @@ data class Access(
 ) {
     companion object {
 
+        /** Everything you can allow by hand. The rest comes from Set Up Over USB. */
         fun all(ctx: Context): List<Access> = listOfNotNull(
             notifications(ctx),
             notificationAccess(ctx),
             bluetooth(ctx),
             battery(ctx),
             xiaomiAutostart(ctx),
-            secureSettings(ctx),
-            developerOptions(ctx),
         )
 
         private fun notifications(ctx: Context) = Access(
+            id = "status",
             name = "Notifications",
-            why = "Lets Bridge show the status notification while it's running.",
+            why = "Shows when Bridge is running",
+            without = "You won't see when Bridge is running",
             granted = Build.VERSION.SDK_INT < 33 ||
                 ctx.checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS) ==
                 PackageManager.PERMISSION_GRANTED,
@@ -48,17 +54,19 @@ data class Access(
         )
 
         private fun notificationAccess(ctx: Context) = Access(
+            id = "notifications",
             name = "Notification access",
-            why = "Lets your notifications appear on the Mac. The switch will be greyed out at first (Android does this " +
-                "for apps installed outside Play): tap the greyed switch once, then open Bridge's App info, tap ⋮ top right → " +
-                "Allow restricted settings, and come back to turn it on.",
+            why = "Sends them to your computer",
+            without = "Computers can't show your notifications",
             granted = NotificationRelay.hasAccess(ctx),
             intent = Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS),
         )
 
         private fun bluetooth(ctx: Context) = Access(
+            id = "nearby",
             name = "Nearby devices",
-            why = "The short-range link that carries notifications and the clipboard.",
+            why = "Links over Bluetooth",
+            without = "Nothing will sync over Bluetooth",
             granted = Build.VERSION.SDK_INT < 31 || listOf(
                 "android.permission.BLUETOOTH_ADVERTISE",
                 "android.permission.BLUETOOTH_CONNECT",
@@ -71,8 +79,10 @@ data class Access(
         )
 
         private fun battery(ctx: Context) = Access(
+            id = "battery",
             name = "Unrestricted battery",
-            why = "Stops Android suspending Bridge, which would drop the link while the screen is off.",
+            why = "Keeps the link alive",
+            without = "Links may drop",
             granted = ctx.getSystemService(PowerManager::class.java)
                 .isIgnoringBatteryOptimizations(ctx.packageName),
             intent = Intent(
@@ -82,18 +92,14 @@ data class Access(
         )
 
         /**
-         * Not grantable by hand: it's `signature|privileged`, and Bridge gets it
-         * from the shell during "Set up over USB". Listed anyway because without
-         * it the phone can't turn its own USB debugging on and off.
+         * Android 13+ greys out Notification access for apps installed outside
+         * a store until "Allow restricted settings" is tapped in App info.
          */
-        private fun secureSettings(ctx: Context) = Access(
-            name = "Change developer settings",
-            why = "Set Up Over USB grants this; you can't tap it. Lets Bridge switch USB debugging on for a session and off afterwards." +
-                if (isXiaomi()) " On Xiaomi, first turn on Developer options → USB debugging (Security settings) " +
-                    "(Xiaomi asks for a SIM and a Mi account), or the grant is refused." else "",
-            granted = AdbToggle.isGranted(ctx),
-            intent = null,
-        )
+        fun mayBeRestricted(ctx: Context): Boolean {
+            if (Build.VERSION.SDK_INT < 33) return false
+            val from = runCatching { ctx.packageManager.getInstallSourceInfo(ctx.packageName).installingPackageName }.getOrNull()
+            return from != "com.android.vending"
+        }
 
         /** Xiaomi, Redmi and POCO all run MIUI/HyperOS and report Xiaomi here. */
         fun isXiaomi(): Boolean =
@@ -108,9 +114,10 @@ data class Access(
         private fun xiaomiAutostart(ctx: Context): Access? {
             if (!isXiaomi()) return null
             return Access(
-                name = "Autostart (Xiaomi)",
-                why = "Xiaomi phones won't let Bridge run in the background without it, so notifications never reach the " +
-                    "computer. Turn on Autostart for Bridge. In Battery saver, set Bridge to No restrictions as well.",
+                id = "autostart",
+                name = "Autostart",
+                why = "Lets Bridge run in the background",
+                without = "Xiaomi stops Bridge in the background",
                 granted = miuiAutostartAllowed(ctx),
                 intent = autostartIntent(),
                 fallback = appDetails(ctx),
@@ -133,18 +140,7 @@ data class Access(
             check.invoke(ops, 10008, android.os.Process.myUid(), ctx.packageName) == android.app.AppOpsManager.MODE_ALLOWED
         }.getOrDefault(false)
 
-        private fun developerOptions(ctx: Context) = Access(
-            name = "USB debugging",
-            why = "Settings → About phone → tap Build number 7 times, then System → Developer options → USB debugging. " +
-                "When the Mac asks \"Allow USB debugging?\", tick Always allow from this computer. " +
-                "After setup you can turn Developer options off again, but do it while on Wi-Fi: that also turns USB " +
-                "debugging off, and Bridge can only restart its helper over Wi-Fi. Once it's back (a few seconds), " +
-                "cellular is fine again.",
-            granted = AdbToggle.isEnabled(ctx),
-            intent = Intent(Settings.ACTION_APPLICATION_DEVELOPMENT_SETTINGS),
-        )
-
-        private fun appDetails(ctx: Context) = Intent(
+        fun appDetails(ctx: Context) = Intent(
             Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
             Uri.parse("package:${ctx.packageName}"),
         )

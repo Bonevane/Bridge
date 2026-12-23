@@ -18,7 +18,8 @@ import java.net.Socket
  *    "MODE keep|lock" sets the keep-ready choice; "STATUS".
  *
  * Careful: streams are matched on their first four bytes, so no control command
- * may begin with VIDE, AUDI, CTRL, CLIP, INST, PUSH, LIST, PULL, FIND or NOTI.
+ * may begin with VIDE, AUDI, CTRL, CLIP, INST, PUSH, LIST, PULL, FIND, APPS, IMGS, IMGR,
+ * SEND, RECV, TREE, THUM, SHAR or NOTI.
  *    Replies are one line: "OK …" or "ERR …".
  *
  * One ticket and one port carry everything, so the Mac's Connect button can
@@ -47,7 +48,12 @@ class ControlProxy(private val ctx: Context) {
         Thread({
             while (!s.isClosed) {
                 val client = runCatching { s.accept() }.getOrNull() ?: break
-                Thread({ handle(client) }, "proxy-conn").start()
+                // A computer may hang up in the middle of anything. That ends
+                // its stream, never the app.
+                Thread({
+                    runCatching { handle(client) }.onFailure { TunnelState.log("A computer's connection ended: ${it.message}") }
+                    runCatching { client.close() }
+                }, "proxy-conn").start()
             }
         }, "proxy-accept").start()
     }
@@ -63,7 +69,8 @@ class ControlProxy(private val ctx: Context) {
             val auth = readLine(input, 200)?.takeIf { it.startsWith("AUTH ") }?.substring(5)
             if (!Pairing.matches(ctx, auth)) {
                 runCatching { it.getOutputStream().write("ERR unauthorized\n".toByteArray()) }
-                TunnelState.log("Refused a stream: wrong or missing pairing secret")
+                // Silent when nothing was said: that's only a computer checking its tunnel is up.
+                if (auth != null) TunnelState.log("Refused a stream: wrong or missing pairing secret")
                 return
             }
             TunnelState.macSeen()
@@ -75,8 +82,19 @@ class ControlProxy(private val ctx: Context) {
                 n += r
             }
             when (String(head)) {
-                "VIDE", "AUDI", "CTRL", "CLIP", "INST", "PUSH", "LIST", "PULL", "FIND" -> pipeToDaemon(it, head)   // daemon streams
+                "VIDE", "AUDI", "CTRL", "CLIP", "INST", "PUSH", "LIST", "PULL", "FIND",
+                "SEND", "RECV", "TREE", "THUM", "IMGR" -> pipeToDaemon(it, head)   // daemon streams
                 "NOTI" -> notifications(it)
+                "SHAR" -> {      // files shared to Bridge from other apps
+                    input.read() // the space after "SHAR"
+                    if (TunnelState.openStreams.incrementAndGet() == 1) TunnelService.current?.holdWifiAwake(true)
+                    try { SharedFiles.serve(ctx, it) } finally {
+                        if (TunnelState.openStreams.decrementAndGet() == 0) TunnelService.current?.holdWifiAwake(false)
+                        TunnelState.macSeen()
+                    }
+                }
+                "APPS" -> { input.read(); AppList.serve(ctx, it) }
+                "IMGS" -> { input.read(); ClipImage.serve(ctx, it) }
                 else -> control(it, head)
             }
         }
@@ -91,8 +109,32 @@ class ControlProxy(private val ctx: Context) {
         }
         // The video stream is what "mirroring" means on the phone's screen.
         val video = String(head) == "VIDE"
+        var start = head
+        var app: String? = null
+        if (video) {
+            val line = readLine(client.getInputStream(), 4096) ?: ""
+            val words = line.split(' ')
+            // Which app a screen of its own is for (for us and the helper, not scrcpy).
+            app = words.firstOrNull { it.startsWith("bridge_app=") }?.substringAfter('=')
+            val refusal = when {
+                // The hidden screen of an app is only for whoever names the app.
+                words.any { it.startsWith("display_id=") } -> "ERR not allowed"
+                words.none { it.startsWith("new_display") } -> { app = null; null }
+                app.isNullOrEmpty() -> "ERR no app named"
+                !LockGate.mayOpen(ctx, app) -> "ERR phone locked"
+                else -> null
+            }
+            if (refusal != null) {
+                runCatching { client.getOutputStream().write("$refusal\n".toByteArray()) }
+                if (TunnelState.openStreams.decrementAndGet() == 0) TunnelService.current?.holdWifiAwake(false)
+                return
+            }
+            start = head + (line + "\n").toByteArray()
+        }
+        app?.let(LockGate::opened)
         if (video && TunnelState.videoStreams.incrementAndGet() == 1) TunnelState.notifyListeners()
-        try { pipeToDaemonInner(client, head) } finally {
+        try { pipeToDaemonInner(client, start) } finally {
+            app?.let(LockGate::closed)
             if (TunnelState.openStreams.decrementAndGet() == 0) {
                 TunnelService.current?.holdWifiAwake(false)
             }
@@ -179,6 +221,7 @@ class ControlProxy(private val ctx: Context) {
             // "START by=<computer name>": the name is for "Mirroring to …".
             "START" -> runCatching {
                 line.substringAfter("by=", "").trim().takeIf { it.isNotEmpty() }?.let { TunnelState.sessionBy = it.take(60) }
+                TunnelState.userStoppedAt = 0
                 DaemonManager.start(ctx)
             }
                 .onSuccess { reply("OK daemon running") }
@@ -204,12 +247,39 @@ class ControlProxy(private val ctx: Context) {
             // Authenticator's codes, as over Bluetooth, on one line: the
             // answer's lines are joined with the record separator (U+001E).
             "CODES" -> reply("OK " + Codes.authenticator(ctx, "a computer over the tunnel").replace('\n', '\u001e'))
+            // An app's own window was closed: close its screen (and the app) now,
+            // instead of waiting for a computer that isn't coming back.
+            "CLOSEAPP" -> {
+                val app = line.substringAfter(' ', "").trim()
+                if (!app.matches(Regex("[A-Za-z0-9_.]+"))) reply("ERR no app named")
+                else {
+                    reply(DaemonManager.call("CLOSEAPP $app", timeoutMs = 8_000)?.firstOrNull() ?: "ERR helper not running")
+                    LockGate.forget(app)
+                }
+            }
+            // A video of an app's own window ended: was that a dropped connection,
+            // or did the app close itself or move to the phone's own screen?
+            "APPLEFT" -> {
+                val app = line.substringAfter(' ', "").trim()
+                if (!app.matches(Regex("[A-Za-z0-9_.]+"))) reply("ERR no app named")
+                else reply(DaemonManager.call("APPLEFT $app")?.firstOrNull() ?: "ERR helper not running")
+            }
+            // Open what a notification points to, while mirroring.
+            "OPEN" -> {
+                val id = line.substringAfter(' ', "").trim().toIntOrNull()
+                val answer = if (id == null) null else DaemonManager.call("OPENNOTIF $id")?.firstOrNull()
+                reply(answer ?: "ERR helper not running")
+            }
             "STATUS" -> {
                 val adb = AdbToggle.isEnabled(ctx)
                 val paused = TunnelService.current?.policy?.isPaused ?: false
                 reply("OK adb=$adb daemon=${DaemonManager.isDaemonAlive()} keep=${Prefs.keepReady(ctx)}" +
                     " keepAt=${Prefs.keepReadyAt(ctx)}" +
-                    " paused=$paused notif=${NotificationRelay.hasAccess(ctx)}")
+                    " paused=$paused notif=${NotificationRelay.hasAccess(ctx)}" +
+                    // "Stop mirroring" pressed on the phone just now: the
+                    // computer must not take the end of the video for a
+                    // dropped connection and start mirroring again.
+                    " stopped=${TunnelState.stoppedByUser} shared=${SharedFiles.countFor(TunnelState.sessionBy)}")
             }
             else -> reply("ERR unknown command")
         }

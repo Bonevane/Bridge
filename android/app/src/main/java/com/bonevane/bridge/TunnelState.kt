@@ -28,6 +28,11 @@ object TunnelState {
     /** Who asked for the last session (sent with START), for "Mirroring to …". */
     @Volatile var sessionBy: String = ""
 
+    /** When "Stop mirroring" was last pressed on the phone (uptime clock), 0 = not since the last START. */
+    @Volatile var userStoppedAt = 0L
+    val stoppedByUser: Boolean
+        get() = userStoppedAt != 0L && android.os.SystemClock.elapsedRealtime() - userStoppedAt < 3 * 60_000
+
     val mirroring: Boolean get() = videoStreams.get() > 0
 
     /** The phone's own Bluetooth is switched off, so no computer can link. */
@@ -54,7 +59,12 @@ object TunnelState {
         notifyListeners()
     }
 
-    fun log(line: String) {
+    private val TICKET = Regex("endpoint[a-z0-9]{20,}")
+
+    fun log(raw: String) {
+        // dumbpipe prints the ticket when it starts; it's half of what gets a
+        // computer in, so it stays out of the log (people paste logs).
+        val line = raw.replace(TICKET, "endpoint… (hidden)")
         android.util.Log.i("Bridge", line) // also visible via `adb logcat -s Bridge`
         synchronized(lines) {
             lines.addLast(line)

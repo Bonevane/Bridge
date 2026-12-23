@@ -26,6 +26,10 @@ import java.util.concurrent.ConcurrentHashMap
  *   CTRL <scid>               attach to that session's control stream
  *   LIST <dir>                a folder in shared storage, one entry per line
  *   PULL <file>               a file from shared storage: "OK <size>" + bytes
+ *   SEND <size>\t<key>\t<dir>\t<name>   like PUSH, but into any folder of shared
+ *                             storage (<name> may hold subfolders), and resumable
+ *   RECV <offset>\t<size>\t<mtime>\t<file>   like PULL, from <offset> on
+ *   TREE <dir>                every file below a folder, as LIST prints them
  *   CLIP                      a standalone clipboard channel: a control-only
  *                             scrcpy-server (no video), relayed both ways, so
  *                             the clipboard syncs without a mirroring window
@@ -42,10 +46,10 @@ import java.util.concurrent.ConcurrentHashMap
  */
 object Daemon {
     private const val PORT = 5577
-    private const val SCRCPY_VERSION = "4.1"  // must match the bundled jar
+    private const val SCRCPY_VERSION = "5.2"  // must match the bundled jar
     private val LOG = File("/data/local/tmp/bridge-daemon.log")
 
-    private class Session(val scid: String, val process: Process, val audio: LocalSocket, val control: LocalSocket)
+    private class Session(val scid: String, val process: Process, val audio: LocalSocket?, val control: LocalSocket, val screen: AppScreens.Screen?)
     private val sessions = ConcurrentHashMap<String, Session>()
     /** Handed on to a successor after an update (shell to shell, never through adbd). */
     @Volatile private var pairSecret = ""
@@ -55,6 +59,8 @@ object Daemon {
         val started = System.currentTimeMillis()
         val uid = android.os.Process.myUid()
         val pid = android.os.Process.myPid()
+        // One log for all helpers, for ever: start it over when it gets long.
+        runCatching { if (LOG.length() > 1_000_000) LOG.delete() }
         log("started uid=$uid pid=$pid")
 
         // Any app on the phone can reach this loopback port, so without the
@@ -121,11 +127,20 @@ object Daemon {
             "PUSH" -> push(s, rest)
             "LIST" -> list(s, rest.trim())
             "FIND" -> find(s, rest)
+            "SEND" -> receive(s, rest)
+            "RECV" -> send(s, rest)
+            "TREE" -> tree(s, rest)
+            "THUM" -> thumbnails(s)
+            "IMGR" -> clipImages(s)
+            "OPENNOTIF" -> openNotification(s, rest.trim().toIntOrNull())
             // Only the app asks these (computers can't reach them: ControlProxy
             // relays just the stream commands), and only with "Share codes" on.
             "NOTIFTEXT" -> notifText(s, rest.trim())
             "AUTHCODES" -> authCodes(s)
+            "WALLPAPER" -> wallpaper(s, rest)
             "ENDSESSIONS" -> endSessions(s)
+            "CLOSEAPP" -> reply(s, "OK closed ${screens.close(rest.trim().ifEmpty { null })}")
+            "APPLEFT" -> reply(s, if (screens.hasLeft(rest.trim())) "OK yes" else "OK no")
             "PULL" -> pull(s, rest.trim())
             "INSTALL" -> install(s, rest.trim().toLongOrNull() ?: 0)
             // How the last INSTALL went, for the app: it replies before `pm`
@@ -138,14 +153,47 @@ object Daemon {
 
     /** Spawns scrcpy-server and pipes its video socket to [s]. Blocks for the session. */
     private fun video(s: Socket, options: String) {
+        val words = options.split(' ').filter { it.isNotBlank() }
+        val app = words.firstOrNull { it.startsWith("bridge_app=") }?.substringAfter('=')
+        val spec = words.firstOrNull { it.startsWith("new_display=") }?.substringAfter('=')
+        // An app in its own window: film a screen that outlives this stream (see AppScreen).
+        val joined = if (app != null && spec != null) {
+            // A window that was closed just now may still be winding down.
+            val until = System.nanoTime() + 4_000_000_000
+            var answer: Pair<AppScreens.Screen, Boolean>? = null
+            while (true) {
+                try { answer = screens.join(app, spec); break } catch (e: AppScreens.Full) {
+                    if (System.nanoTime() > until) { reply(s, "ERR ${e.message}"); return }
+                    Thread.sleep(250)
+                }
+            }
+            answer
+        } else null
+        if (joined == null) { film(s, words.filterNot { it.startsWith("bridge_app=") }, ""); return }
+        val (screen, stillThere) = joined
+        try {
+            val rest = words.filterNot { it.startsWith("bridge_app=") || it.startsWith("new_display=") || it.startsWith("vd_") }
+            // "kept": the app is still there as you left it, so don't start it again.
+            film(s, rest + "display_id=${screen.id}", if (stillThere) " kept" else "", screen)
+        } finally { screens.leave(screen) }
+    }
+
+    private val screens = AppScreens(::log)
+
+    /** Runs scrcpy with [wanted] and pipes its video to [s]. [note] goes behind the "OK scid=…". */
+    private fun film(s: Socket, wanted: List<String>, note: String, screen: AppScreens.Screen? = null) {
         val jar = findJar() ?: run { reply(s, "ERR scrcpy jar not found"); return }
         val scid = "%08x".format((Math.random() * 0x7fffffff).toInt())
         val args = mutableListOf(
             "app_process", "/", "com.genymobile.scrcpy.Server", SCRCPY_VERSION,
-            "scid=$scid", "tunnel_forward=true", "audio=true", "audio_codec=aac",
+            "scid=$scid", "tunnel_forward=true", "audio_codec=aac",
             "send_dummy_byte=false", "log_level=info"
         )
-        args += options.split(' ').filter { it.isNotBlank() }
+        args += wanted
+        // An app in its own window comes without sound: the phone's sound is
+        // one stream, and the mirroring window may be playing it already.
+        val silent = "audio=false" in wanted
+        if (!silent) args += "audio=true"
         val process = ProcessBuilder(args).apply {
             environment()["CLASSPATH"] = jar
             redirectErrorStream(true)
@@ -157,40 +205,55 @@ object Daemon {
         val videoSock = connectLocal("scrcpy_$scid") ?: run {
             process.destroy(); reply(s, "ERR scrcpy-server did not start"); return
         }
-        val audioSock = connectLocal("scrcpy_$scid") ?: run {
-            videoSock.close(); process.destroy(); reply(s, "ERR audio socket"); return
+        val audioSock = if (silent) null else connectLocal("scrcpy_$scid") ?: run {
+            videoSock.end(); process.destroy(); reply(s, "ERR audio socket"); return
         }
         val controlSock = connectLocal("scrcpy_$scid") ?: run {
-            videoSock.close(); audioSock.close(); process.destroy(); reply(s, "ERR control socket"); return
+            videoSock.end(); audioSock?.end(); process.destroy(); reply(s, "ERR control socket"); return
         }
-        sessions[scid] = Session(scid, process, audioSock, controlSock)
-        reply(s, "OK scid=$scid")
+        sessions[scid] = Session(scid, process, audioSock, controlSock, screen)
+        reply(s, "OK scid=$scid$note")
         // The video only flows phone → computer, so nothing here would notice
         // the computer hanging up while the screen is still (no frames, no
         // failed write). The session then lingered: scrcpy-server kept
         // capturing in the background, and the open stream made the phone
         // think another computer was still mirroring, so it never went back to
         // Nearby. Watch the computer's side; when it closes, end the session.
-        hangUpWhenClosed(s) { runCatching { videoSock.close() } }
+        val end = { videoSock.end() }
+        hangUpWhenClosed(s) { runCatching { end() } }
+        screen?.videos?.add(end)
         try {
             pump(videoSock.inputStream, s.getOutputStream())
         } finally {
             log("session $scid: video ended")
+            screen?.videos?.remove(end)
             sessions.remove(scid)
-            runCatching { videoSock.close() }
-            runCatching { audioSock.close() }
-            runCatching { controlSock.close() }
+            runCatching { videoSock.end() }
+            runCatching { audioSock?.end() }
+            runCatching { controlSock.end() }
             process.destroy()
         }
     }
 
     /** Pipes a running session's audio stream to [s]. */
     private fun audio(s: Socket, scid: String) {
-        val session = sessions[scid] ?: run { reply(s, "ERR no such session"); return }
+        val sound = sessions[scid]?.audio ?: run { reply(s, "ERR no such session"); return }
         reply(s, "OK")
         // As for video: a silent phone sends nothing, so notice the hang-up.
         hangUpWhenClosed(s) { runCatching { s.close() } }
-        pump(session.audio.inputStream, s.getOutputStream())
+        pump(sound.inputStream, s.getOutputStream())
+    }
+
+    /**
+     * Really ends a scrcpy socket. close() alone doesn't while another thread is
+     * waiting to read from it: that read keeps the connection open, so scrcpy
+     * never heard, and went on capturing (with an app's own screen left behind
+     * on the phone) until the next frame happened to come along.
+     */
+    private fun LocalSocket.end() {
+        runCatching { shutdownInput() }
+        runCatching { shutdownOutput() }
+        runCatching { close() }
     }
 
     /**
@@ -216,8 +279,13 @@ object Daemon {
         val ctl = session.control
         val t = Thread { pump(ctl.inputStream, s.getOutputStream()) }
         t.start()
-        pump(s.getInputStream(), ctl.outputStream)
-        runCatching { ctl.close() }
+        val screen = session.screen?.takeIf { it.takesClicks }
+        if (screen == null) pump(s.getInputStream(), ctl.outputStream)
+        else {
+            runCatching { AppInput.relay(s.getInputStream(), ctl.outputStream, screen::click) }
+            screen.click("END")
+        }
+        runCatching { ctl.end() }
         t.join()
     }
 
@@ -230,7 +298,7 @@ object Daemon {
         val size = args.substringBefore(' ').trim().toLongOrNull() ?: 0
         val rawName = args.substringAfter(' ', "").trim()
         // Keep the name a plain file name: never let it escape the folder.
-        val name = File(rawName).name.ifEmpty { "bridge-file" }
+        val name = SafeName.of(File(rawName).name).ifEmpty { "bridge-file" }
         if (size <= 0 || size > MAX_PUSH) { reply(s, "ERR size"); return }
         val target = freeName(File("/sdcard/Download"), name)
         runCatching {
@@ -273,10 +341,11 @@ object Daemon {
     private fun endSessions(s: Socket) {
         val n = sessions.size
         sessions.values.toList().forEach { session ->
-            runCatching { session.audio.close() }
-            runCatching { session.control.close() }
+            runCatching { session.audio?.end() }
+            runCatching { session.control.end() }
             session.process.destroy()
         }
+        Thread { Thread.sleep(1_000); screens.close(null) }.start()
         log("ended $n session(s) from the phone")
         reply(s, "OK ended $n")
     }
@@ -521,6 +590,269 @@ object Daemon {
         log("sent ${f.path} ($size bytes)")
     }
 
+    // MARK: resumable transfers
+
+    /** Half-received files wait here, out of sight, until the computer finishes them. */
+    private val PARTIALS = File("$STORAGE_ROOT/.bridge-partial")
+    private const val PARTIAL_DAYS = 3L
+
+    /**
+     * SEND <size>\t<key>\t<dir>\t<name>. <key> names this exact file (the
+     * computer derives it from the path, size and date), so asking again after
+     * a dropped connection finds the part that already arrived. We answer
+     * "OK <offset>", the computer sends the rest from there, and we answer
+     * "OK saved to …" once it's in place. An empty <dir> means Download.
+     */
+    private fun receive(s: Socket, args: String) {
+        val f = args.split('\t', limit = 4)
+        val size = f.getOrNull(0)?.trim()?.toLongOrNull() ?: -1
+        val key = f.getOrNull(1).orEmpty()
+        if (f.size != 4 || size < 0 || size > MAX_PUSH || !key.matches(Regex("[0-9a-f]{16,64}"))) { reply(s, "ERR bad request"); return }
+        val dir = inStorage(f[2].ifEmpty { "$STORAGE_ROOT/Download" }) ?: run { reply(s, "ERR not a folder in shared storage"); return }
+        // The name may be "Trip/day 1/a.jpg", but must stay below <dir>.
+        val wanted = runCatching { File(dir, SafeName.ofPath(f[3])).canonicalFile }.getOrNull()
+            ?.takeIf { it.path.startsWith(dir.path + "/") } ?: run { reply(s, "ERR bad name"); return }
+
+        PARTIALS.mkdirs()
+        val old = System.currentTimeMillis() - PARTIAL_DAYS * 24 * 3600 * 1000
+        PARTIALS.listFiles()?.forEach { if (it.lastModified() < old) it.delete() }
+        val part = File(PARTIALS, key)
+        // Two connections writing one part would garble it: the newest one wins.
+        val mine = Any()
+        val previous = receiving.put(key, s to mine)
+        previous?.let { (socket, _) -> runCatching { socket.close() }; Thread.sleep(200) }
+        try {
+            if (part.length() > size) part.delete()
+            val have = part.length()
+            if (dir.usableSpace < size - have) { reply(s, "ERR the phone is out of space"); return }
+            reply(s, "OK $have")
+            java.io.FileOutputStream(part, true).use { out ->
+                val buf = ByteArray(128 * 1024)
+                var left = size - have
+                val input = s.getInputStream()
+                while (left > 0) {
+                    val r = input.read(buf, 0, minOf(buf.size.toLong(), left).toInt())
+                    if (r < 0) { log("transfer of ${wanted.name} stopped with $left bytes to go; keeping the part"); return }
+                    out.write(buf, 0, r); left -= r
+                }
+            }
+            wanted.parentFile?.mkdirs()
+            val target = freeName(wanted.parentFile ?: dir, wanted.name)
+            if (!part.renameTo(target)) { reply(s, "ERR couldn't save into ${wanted.parent}"); return }
+            log("received ${target.path} ($size bytes, resumed at $have)")
+            reply(s, "OK saved to ${target.path.removePrefix("$STORAGE_ROOT/")}")
+            scan(target)
+        } catch (e: java.io.IOException) {
+            log("transfer of ${wanted.name} stopped: ${e.message}; keeping the part")
+            runCatching { reply(s, "ERR ${e.message}") }
+        } finally {
+            receiving.computeIfPresent(key) { _, v -> if (v.second === mine) null else v }
+        }
+    }
+
+    private val receiving = ConcurrentHashMap<String, Pair<Socket, Any>>()
+
+    /** Tells Android about a new file, so it shows in Files and the gallery. */
+    private fun scan(f: File) {
+        runCatching {
+            ProcessBuilder("am", "broadcast", "-a", "android.intent.action.MEDIA_SCANNER_SCAN_FILE",
+                "-d", android.net.Uri.fromFile(f).toString()).redirectErrorStream(true)
+                .redirectOutput(File("/dev/null")).start().waitFor()
+        }
+    }
+
+    /**
+     * RECV <offset>\t<size>\t<mtime>\t<file>: the file from <offset> on, if it
+     * still has that size and date; from the start if it changed since. The
+     * answer says which: "OK <size>\t<mtime>\t<offset>", then the bytes.
+     */
+    private fun send(s: Socket, args: String) {
+        val a = args.split('\t', limit = 4)
+        val f = a.getOrNull(3)?.let { inStorage(it) }?.takeIf { it.isFile && it.canRead() }
+            ?: run { reply(s, "ERR not a readable file in shared storage"); return }
+        val size = f.length()
+        val same = a[1].toLongOrNull() == size && a[2].toLongOrNull() == f.lastModified()
+        val from = (a[0].toLongOrNull() ?: 0).takeIf { same && it in 0..size } ?: 0
+        reply(s, "OK $size\t${f.lastModified()}\t$from")
+        runCatching {
+            java.io.RandomAccessFile(f, "r").use { input ->
+                input.seek(from)
+                val buf = ByteArray(128 * 1024)
+                val out = s.getOutputStream()
+                var left = size - from
+                while (left > 0) {
+                    val r = input.read(buf, 0, minOf(buf.size.toLong(), left).toInt())
+                    if (r < 0) break
+                    out.write(buf, 0, r); left -= r
+                }
+                out.flush()
+            }
+        }
+        log("sent ${f.path} ($size bytes, from $from)")
+    }
+
+    /** WALLPAPER <1 home, 2 lock> <width> <height>: that picture as a base64 JPEG. Only the app asks (see [LockPicture]). */
+    private fun wallpaper(s: Socket, rest: String) {
+        val (which, w, h) = rest.trim().split(' ').mapNotNull { it.toIntOrNull() }.takeIf { it.size == 3 }
+            ?: return reply(s, "ERR which width height")
+        if (w !in 1..2000 || h !in 1..4000) return reply(s, "ERR size")
+        runCatching { ShellWallpaper.jpeg(which, w, h) }
+            .onSuccess { reply(s, "OK " + android.util.Base64.encodeToString(it, android.util.Base64.NO_WRAP)) }
+            .onFailure { reply(s, "ERR ${(it as? java.lang.reflect.InvocationTargetException)?.targetException ?: it}".replace('\n', ' ')) }
+    }
+
+    /**
+     * THUM: then one path per line; each is answered with a 4-byte length and
+     * that many bytes of a small JPEG (length 0: no preview). One stream for
+     * many pictures, because opening a stream costs several round trips.
+     */
+    private fun thumbnails(s: Socket) {
+        val out = java.io.DataOutputStream(java.io.BufferedOutputStream(s.getOutputStream()))
+        reply(s, "OK")
+        while (true) {
+            val path = readLine(s.getInputStream()) ?: return
+            val f = inStorage(path)?.takeIf { it.isFile }
+            val jpeg = f?.let {
+                runCatching { preview(it) }.onFailure { e -> log("no preview for a .${it.extension}: $e") }.getOrNull()
+            } ?: ByteArray(0)
+            out.writeInt(jpeg.size); out.write(jpeg); out.flush()
+        }
+    }
+
+    /**
+     * IMGR: pictures copied on the phone, for as long as the stream is open.
+     * Each comes as "<size> <mime>\n" and the bytes. scrcpy's clipboard only
+     * carries text. Asks once a second whether the clipboard changed (which
+     * reads only its label and type), and reads it only when it's a picture.
+     */
+    private fun clipImages(s: Socket) {
+        val clipboard = runCatching { ShellClipboard() }.getOrElse { reply(s, "ERR ${it.message}"); return }
+        reply(s, "OK")
+        var open = true
+        hangUpWhenClosed(s) { open = false }
+        var last = runCatching { clipboard.description()?.timestamp }.getOrNull()    // not what was there already
+        while (open) {
+            Thread.sleep(1000)
+            val d = runCatching { clipboard.description() }.getOrNull() ?: continue
+            if (d.timestamp == last) continue
+            last = d.timestamp
+            if (d.label == ClipImage.LABEL) continue            // it came from a computer
+            if ((0 until d.mimeTypeCount).none { d.getMimeType(it).startsWith("image/") }) continue
+            runCatching {
+                val uri = clipboard.clip()?.getItemAt(0)?.uri?.takeIf { it.scheme == "content" } ?: error("no picture in it")
+                val raw = readContent(uri)
+                val (mime, bytes) = smaller(raw)
+                s.getOutputStream().apply { write("${bytes.size} $mime\n".toByteArray()); write(bytes); flush() }
+                log("copied picture sent: ${bytes.size} bytes")
+            }.onFailure { log("copied picture not sent: $it") }
+        }
+    }
+
+    /** Reads another app's picture. Reading the clipboard is what gives us leave to. */
+    private fun readContent(uri: android.net.Uri): ByteArray {
+        val p = ProcessBuilder("content", "read", "--uri", uri.toString()).redirectErrorStream(false).start()
+        val out = java.io.ByteArrayOutputStream()
+        p.inputStream.use { input ->
+            val buf = ByteArray(64 * 1024)
+            while (true) {
+                val r = input.read(buf); if (r < 0) break
+                out.write(buf, 0, r)
+                if (out.size() > 40 * 1024 * 1024) { p.destroy(); error("too big") }
+            }
+        }
+        if (out.size() == 0) error("nothing to read: " + p.errorStream.bufferedReader().readText().take(200))
+        return out.toByteArray()
+    }
+
+    /** Small pictures as they are; big ones as a JPEG of at most 2560 px, so pasting doesn't take minutes. */
+    private fun smaller(raw: ByteArray): Pair<String, ByteArray> {
+        val o = android.graphics.BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        android.graphics.BitmapFactory.decodeByteArray(raw, 0, raw.size, o)
+        val mime = o.outMimeType ?: error("not a picture")
+        if (raw.size <= 600_000 && (mime == "image/png" || mime == "image/jpeg")) return mime to raw
+        o.inSampleSize = Integer.highestOneBit((maxOf(o.outWidth, o.outHeight) / 2560).coerceAtLeast(1))
+        o.inJustDecodeBounds = false
+        var b = android.graphics.BitmapFactory.decodeByteArray(raw, 0, raw.size, o) ?: error("can't decode it")
+        val scale = 2560f / maxOf(b.width, b.height)
+        if (scale < 1) b = android.graphics.Bitmap.createScaledBitmap(b, (b.width * scale).toInt(), (b.height * scale).toInt(), true)
+        val out = java.io.ByteArrayOutputStream()
+        b.compress(android.graphics.Bitmap.CompressFormat.JPEG, 88, out)
+        return "image/jpeg" to out.toByteArray()
+    }
+
+    /** A JPEG of about 128 px, decoded small from the start so a 50 MP photo costs little. */
+    private fun preview(f: File): ByteArray? {
+        val bitmap = when (f.extension.lowercase()) {
+            "mp4", "mkv", "webm", "mov", "3gp", "avi" -> android.media.MediaMetadataRetriever().let { r ->
+                // Fed the bytes ourselves: given a path, Android asks its media
+                // provider, which needs an app around it, and we're a bare process.
+                java.io.RandomAccessFile(f, "r").use { file ->
+                    try {
+                        r.setDataSource(object : android.media.MediaDataSource() {
+                            override fun readAt(at: Long, into: ByteArray, offset: Int, size: Int): Int {
+                                if (size == 0) return 0
+                                file.seek(at)
+                                return file.read(into, offset, size)
+                            }
+                            override fun getSize() = file.length()
+                            override fun close() {}
+                        })
+                        r.getScaledFrameAtTime(-1, 0, 128, 128)
+                    } finally { r.release() }
+                }
+            }
+            "jpg", "jpeg", "png", "webp", "gif", "heic", "heif", "avif", "bmp", "dng" -> {
+                val o = android.graphics.BitmapFactory.Options().apply { inJustDecodeBounds = true }
+                android.graphics.BitmapFactory.decodeFile(f.path, o)
+                o.inSampleSize = Integer.highestOneBit((maxOf(o.outWidth, o.outHeight) / 128).coerceAtLeast(1))
+                o.inJustDecodeBounds = false
+                android.graphics.BitmapFactory.decodeFile(f.path, o)?.let { b ->
+                    val turn = runCatching { android.media.ExifInterface(f.path).let {
+                        when (it.getAttributeInt(android.media.ExifInterface.TAG_ORIENTATION, 1)) { 3 -> 180f; 6 -> 90f; 8 -> 270f; else -> 0f }
+                    } }.getOrDefault(0f)
+                    if (turn == 0f) b else android.graphics.Bitmap.createBitmap(b, 0, 0, b.width, b.height,
+                        android.graphics.Matrix().apply { postRotate(turn) }, true)
+                }
+            }
+            else -> null
+        } ?: return null
+        return java.io.ByteArrayOutputStream().also { bitmap.compress(android.graphics.Bitmap.CompressFormat.JPEG, 70, it) }.toByteArray()
+    }
+
+    /**
+     * Opens what a notification points to. Android only lets a *visible* app
+     * do that, so the shell starts Bridge's invisible [OpenNotificationActivity],
+     * which does it from there.
+     */
+    private fun openNotification(s: Socket, id: Int?) {
+        if (id == null) { reply(s, "ERR no notification"); return }
+        val p = ProcessBuilder("am", "start", "-n", "com.bonevane.bridge/.OpenNotificationActivity", "--ei", "id", "$id")
+            .redirectErrorStream(true).start()
+        val said = p.inputStream.bufferedReader().readText()
+        reply(s, if (p.waitFor() == 0 && !said.contains("Error")) "OK opening" else "ERR couldn't open it")
+    }
+
+    /** TREE <dir>: every file below it, names relative to it. At most 20,000, else an error. */
+    private fun tree(s: Socket, path: String) {
+        val dir = inStorage(path)?.takeIf { it.isDirectory } ?: run { reply(s, "ERR not a folder in shared storage"); return }
+        val out = StringBuilder("OK ${dir.path}\n")
+        var n = 0
+        val queue = ArrayDeque(listOf(dir))
+        while (queue.isNotEmpty()) {
+            for (f in queue.removeFirst().listFiles() ?: continue) {
+                if (f == PARTIALS || '\t' in f.name || '\n' in f.name) continue
+                // Links could lead out of shared storage, or round in circles.
+                if (java.nio.file.Files.isSymbolicLink(f.toPath())) continue
+                if (f.isDirectory) { queue.add(f); continue }
+                if (++n > 20_000) { reply(s, "ERR more than 20,000 files; pick a smaller folder"); return }
+                out.append("f\t").append(f.length()).append('\t').append(f.lastModified()).append('\t')
+                    .append(f.path.removePrefix(dir.path + "/")).append('\n')
+            }
+        }
+        out.append('\n')
+        s.getOutputStream().write(out.toString().toByteArray()); s.getOutputStream().flush()
+    }
+
     private const val MAX_APK = 200L * 1024 * 1024
     private const val MAX_PUSH = 4L * 1024 * 1024 * 1024
 
@@ -616,7 +948,7 @@ object Daemon {
         val t = Thread { pump(ctl.inputStream, s.getOutputStream()) }
         t.start()
         pump(s.getInputStream(), ctl.outputStream)
-        runCatching { ctl.close() }; t.join(); process.destroy()
+        runCatching { ctl.end() }; t.join(); process.destroy()
         log("clip channel ended")
     }
 
@@ -681,18 +1013,20 @@ object Daemon {
      * (PUSH/INSTALL names and FIND words are far shorter.)
      */
     private fun readLine(input: InputStream): String? {
-        val sb = StringBuilder()
+        // Bytes first, then UTF-8: byte-by-byte characters garbled every name
+        // with an accent or a non-Latin letter in it.
+        val line = java.io.ByteArrayOutputStream()
         while (true) {
-            if (sb.length >= 64 * 1024) return null
+            if (line.size() >= 64 * 1024) return null
             val c = runCatching { input.read() }.getOrElse { return null }
-            if (c < 0) return if (sb.isEmpty()) null else sb.toString()
-            if (c == '\n'.code) return sb.toString()
-            sb.append(c.toChar())
+            if (c < 0) return if (line.size() == 0) null else line.toString("UTF-8")
+            if (c == '\n'.code) return line.toString("UTF-8")
+            line.write(c)
         }
     }
 
     private fun log(msg: String) {
-        val ts = java.text.SimpleDateFormat("HH:mm:ss", java.util.Locale.US).format(java.util.Date())
+        val ts = java.text.SimpleDateFormat("MM-dd HH:mm:ss", java.util.Locale.US).format(java.util.Date())
         runCatching { LOG.appendText("$ts $msg\n") }
         println("$ts $msg")
     }

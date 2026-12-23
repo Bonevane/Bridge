@@ -37,6 +37,7 @@ object MediaRelay {
     @Volatile private var lastLine = "state=none"
     @Volatile private var lastArt: String? = null   // "key\tbase64"
     private var lastArtKey: String? = null
+    private var lastArtLook = 0
 
     fun subscribe(line: (String) -> Unit, art: (String) -> Unit) {
         listeners.add(line); artListeners.add(art)
@@ -166,7 +167,10 @@ object MediaRelay {
 
     /**
      * Album art, small (96 px JPEG at 70%, about 3 KB: it's shown at 48–56
-     * px, and every KB is several Bluetooth packets), once per track.
+     * px, and every KB is several Bluetooth packets), once per track and
+     * picture. Spotify puts a placeholder with a new title and the real cover a
+     * moment later, so a song whose picture changes sends it again, under the
+     * same key, which makes the computers replace the one they have.
      * Returns its key; the image itself is sent after the line (see publish).
      */
     private fun sendArtIfNew(meta: MediaMetadata, title: String, artist: String, album: String): String? {
@@ -175,17 +179,27 @@ object MediaRelay {
             ?: meta.getBitmap(MediaMetadata.METADATA_KEY_DISPLAY_ICON)
             ?: return null
         val key = Integer.toHexString("$title|$artist|$album".hashCode())
-        if (key == lastArtKey) return key
+        val look = look(bitmap)
+        if (key == lastArtKey && look == lastArtLook) return key
         val jpeg = runCatching {
             val scaled = Bitmap.createScaledBitmap(bitmap, 96, 96 * bitmap.height / bitmap.width.coerceAtLeast(1), true)
             java.io.ByteArrayOutputStream().also { scaled.compress(Bitmap.CompressFormat.JPEG, 70, it) }.toByteArray()
         }.getOrNull() ?: return null
+        if (key == lastArtKey) TunnelState.log("Now Playing: the song's real cover arrived")
         lastArtKey = key
+        lastArtLook = look
         val message = key + "\t" + android.util.Base64.encodeToString(jpeg, android.util.Base64.NO_WRAP)
         lastArt = message
         pendingArt = message
         return key
     }
+
+    /** Tells two pictures apart, cheaply: a tiny copy's pixels as one number. */
+    private fun look(bitmap: Bitmap): Int = runCatching {
+        val soft = if (bitmap.config == Bitmap.Config.HARDWARE) bitmap.copy(Bitmap.Config.ARGB_8888, false) else bitmap
+        val tiny = Bitmap.createScaledBitmap(soft, 16, 16, true)
+        IntArray(256).also { tiny.getPixels(it, 0, 16, 0, 0, 16, 16) }.contentHashCode()
+    }.getOrDefault(0)
 
     /** "media play|pause|toggle|next|prev|seek <ms>" from a computer. */
     fun command(args: String) {

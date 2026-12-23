@@ -23,8 +23,17 @@
     <uses-permission android:name="android.permission.WRITE_SECURE_SETTINGS"
         tools:ignore="ProtectedPermissions" />
 
+    <!-- The apps in the launcher: to open one in its own window on a computer. -->
+    <queries>
+        <intent>
+            <action android:name="android.intent.action.MAIN" />
+            <category android:name="android.intent.category.LAUNCHER" />
+        </intent>
+    </queries>
+
     <application
         android:allowBackup="false"
+        android:enableOnBackInvokedCallback="true"
         android:icon="@mipmap/ic_launcher"
         android:label="Bridge"
         android:theme="@style/Theme.Bridge">
@@ -84,14 +93,30 @@
             android:excludeFromRecents="true"
             android:noHistory="true"
             android:taskAffinity=""
-            android:label="Send to Mac"
+            android:label="Bridge"
             android:theme="@android:style/Theme.Translucent.NoTitleBar">
             <intent-filter>
                 <action android:name="android.intent.action.SEND" />
                 <category android:name="android.intent.category.DEFAULT" />
-                <data android:mimeType="text/plain" />
+                <data android:mimeType="*/*" />
+            </intent-filter>
+            <intent-filter>
+                <action android:name="android.intent.action.SEND_MULTIPLE" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <data android:mimeType="*/*" />
             </intent-filter>
         </activity>
+
+        <!-- Opens what a notification clicked on a computer points to. Only the
+             shell (Bridge's helper) holds this permission. -->
+        <activity
+            android:name=".OpenNotificationActivity"
+            android:exported="true"
+            android:permission="android.permission.WRITE_SECURE_SETTINGS"
+            android:excludeFromRecents="true"
+            android:noHistory="true"
+            android:taskAffinity=""
+            android:theme="@android:style/Theme.Translucent.NoTitleBar" />
 
         <service
             android:name=".ClipboardTile"
@@ -122,5 +147,12 @@
             android:name=".TicketProvider"
             android:authorities="com.bonevane.bridge.ticket"
             android:exported="true" />
+
+        <!-- The picture last copied on a computer, for the app it's pasted into. -->
+        <provider
+            android:name=".ClipImageProvider"
+            android:authorities="com.bonevane.bridge.clip"
+            android:exported="false"
+            android:grantUriPermissions="true" />
     </application>
 </manifest>

@@ -90,6 +90,11 @@ class BleLink(private val context: Context) {
         const val TYPE_ART: Byte = 10
         /** Authenticator codes, in answer to "codes": see [Codes.authenticator]. */
         const val TYPE_CODES: Byte = 11
+        /** The lock screen's wallpaper, in answer to "wallpaper": see [LockPicture]. */
+        const val TYPE_WALLPAPER: Byte = 13
+
+        /** Files shared to Bridge are waiting: "<count>\t<bytes>\t<first name>", see [SharedFiles]. */
+        const val TYPE_SHARED: Byte = 12
 
         /** Conservative: the default ATT MTU is 23, of which 3 bytes are overhead. */
         private const val MIN_PAYLOAD = 20
@@ -439,6 +444,7 @@ class BleLink(private val context: Context) {
             TYPE_STATUS,
             "daemon=${if (daemon) 1 else 0}" +
                 " tunnel=${if (TunnelState.tunnelOn) 1 else 0}" +
+                " ready=${if (TunnelState.tunnelOn && TunnelState.ready) 1 else 0}" +
                 " keep=${if (Prefs.keepReady(context)) 1 else 0}" +
                 " keepAt=${Prefs.keepReadyAt(context)}" +
                 " paused=${if (paused) 1 else 0}" +
@@ -461,8 +467,19 @@ class BleLink(private val context: Context) {
                 // How a renewal is going, which is all a computer's Renew button can show.
                 " keyrenew=${KeyKeeper.renewReport()}" +
                 // "Share codes with computers": whether the Codes window may ask.
-                " codes=${if (Prefs.shareCodes(context)) 1 else 0}"
+                " codes=${if (Prefs.shareCodes(context)) 1 else 0}" +
+                // "Open apps while locked", for the computers' settings to show.
+                " applock=${if (Prefs.appsWhileLocked(context)) 1 else 0}" +
+                // Changes when the wallpaper does: a computer that has another
+                // one asks for the picture (see [LockPicture]).
+                " wall=${LockPicture.id(context)}"
         )
+    }
+
+    fun announceShared() = peers.values.filter { it.verified }.forEach { announceSharedTo(it) }
+
+    private fun announceSharedTo(peer: Peer) {
+        SharedFiles.announcement(peer.name)?.let { sendTo(peer, TYPE_SHARED, it) }
     }
 
     private fun sendIcon(pkg: String) {
@@ -806,7 +823,20 @@ class BleLink(private val context: Context) {
                     TunnelState.log("Mac turned the tunnel off over Bluetooth")
                     TunnelService.setTunnel(context, false, remember = false)
                 }
+                // The Anywhere switch in a computer's menu: the mode itself, as
+                // if chosen on this screen, not just the tunnel for a session.
+                "mode anywhere", "mode nearby" -> {
+                    val anywhere = message.trim().endsWith("anywhere")
+                    TunnelState.log("A computer switched the phone to ${if (anywhere) "Anywhere" else "Nearby"}")
+                    Prefs.setTunnelEnabled(context, anywhere)
+                    TunnelService.setTunnel(context, anywhere)
+                }
+                "pause" -> Thread({ TunnelService.current?.policy?.pause(15); sendStatus() }, "pause").start()
+                "resume" -> Thread({ TunnelService.current?.policy?.resume(); sendStatus() }, "resume").start()
                 "status" -> sendStatus()        // probes, and "what's your state?"
+                "wallpaper" -> Thread({
+                    LockPicture.message(context)?.let { sendTo(peer, TYPE_WALLPAPER, it) }
+                }, "wallpaper").start()
                 // The Codes window: Authenticator's codes, read by the helper (a few seconds).
                 "codes" -> Thread({
                     sendTo(peer, TYPE_CODES, Codes.authenticator(context, "the ${peer.name ?: peer.label}"))
@@ -842,6 +872,7 @@ class BleLink(private val context: Context) {
                         peer.name = rest.substringAfter(' ', "").trim().take(60).ifEmpty { null }
                         peer.name?.let { Prefs.rememberComputer(context, it, peer.platform) }
                         updateConnected()
+                        announceSharedTo(peer)      // shared while no computer was near
                     }
                     // "reply 12 On my way": answer notification 12 through its
                     // own Reply action. The text is the rest of the line.

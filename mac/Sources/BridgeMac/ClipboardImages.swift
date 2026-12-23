@@ -51,23 +51,24 @@ final class ClipboardImages {
         return rep.representation(using: .jpeg, properties: [.compressionFactor: 0.85]).map { Picture(data: $0, mime: "image/jpeg") }
     }
 
-    /// The same, light enough for Bluetooth: seconds rather than a minute.
+    /// The same, light enough for Bluetooth, which carries some 14 KB a second:
+    /// HEIC, half the size of a JPEG. The phone turns it into an ordinary picture.
     static func light(_ picture: Picture) -> Picture? {
-        let limit = 100_000
+        let limit = 60_000
         if picture.data.count <= limit { return picture }
         guard let cg = NSBitmapImageRep(data: picture.data)?.cgImage else { return nil }
-        for (side, quality) in [(1600.0, 0.75), (1280, 0.65), (1000, 0.55)] {
+        for (side, quality) in [(1600.0, 0.65), (1600, 0.5), (1280, 0.45), (1000, 0.4)] {
             let scale = min(1, side / Double(max(cg.width, cg.height)))
             let w = max(1, Int(Double(cg.width) * scale)), h = max(1, Int(Double(cg.height) * scale))
             guard let ctx = CGContext(data: nil, width: w, height: h, bitsPerComponent: 8, bytesPerRow: 0, space: CGColorSpace(name: CGColorSpace.sRGB)!,
-                                      bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue) else { return nil }
-            ctx.setFillColor(.white)                 // JPEG has no see-through
-            ctx.fill(CGRect(x: 0, y: 0, width: w, height: h))
+                                      bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else { return nil }
             ctx.interpolationQuality = .high
             ctx.draw(cg, in: CGRect(x: 0, y: 0, width: w, height: h))
-            guard let small = ctx.makeImage(), let jpeg = NSBitmapImageRep(cgImage: small)
-                .representation(using: .jpeg, properties: [.compressionFactor: quality]) else { return nil }
-            if jpeg.count <= limit || side == 1000 { return Picture(data: jpeg, mime: "image/jpeg") }
+            let out = NSMutableData()
+            guard let small = ctx.makeImage(), let file = CGImageDestinationCreateWithData(out, UTType.heic.identifier as CFString, 1, nil) else { return nil }
+            CGImageDestinationAddImage(file, small, [kCGImageDestinationLossyCompressionQuality: quality] as CFDictionary)
+            guard CGImageDestinationFinalize(file) else { return nil }
+            if out.length <= limit || side == 1000 { return Picture(data: out as Data, mime: "image/heic") }
         }
         return nil
     }

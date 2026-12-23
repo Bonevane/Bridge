@@ -272,7 +272,13 @@ final class BluetoothLink: NSObject {
         guard !picture.parts.contains(where: { $0 == nil }) else { return }
         let whole = picture.parts.reduce(into: Data()) { $0.append($1!) }
         picture = ("", [])
-        onPicture?(whole, head[3] == "image/png")
+        // WebP saves time on the way, but few Mac apps can paste it.
+        if head[3] == "image/webp" {
+            guard let png = NSBitmapImageRep(data: whole)?.representation(using: .png, properties: [:]) else { return }
+            onPicture?(png, true)
+        } else {
+            onPicture?(whole, head[3] == "image/png")
+        }
     }
 
     /// Asks the phone to switch its internet tunnel on or off. This is what lets

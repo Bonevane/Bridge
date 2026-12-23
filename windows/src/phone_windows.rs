@@ -1339,9 +1339,10 @@ fn press_paste(session: &Session) {
 
 fn paste(session: &Session, sync: bool, view: u32, events: &mpsc::Sender<Event>) {
     let Some(mut c) = sync.then(|| arboard::Clipboard::new().ok()).flatten() else { return press_paste(session) };
+    let files = c.get().file_list().is_ok_and(|f| !f.is_empty()); // on Linux these come with their paths as text
     match c.get_text() {
-        Ok(text) if !text.is_empty() => session.send(&scrcpy::clipboard(&text, true)),
-        _ if c.get_image().is_ok() => { let _ = events.send(Event::PastePicture(view)); }
+        Ok(text) if !text.is_empty() && !files => session.send(&scrcpy::clipboard(&text, true)),
+        _ if crate::clipboard::has_picture(&mut c) => { let _ = events.send(Event::PastePicture(view)); }
         _ => press_paste(session),
     }
 }

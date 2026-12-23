@@ -43,7 +43,7 @@ impl Watcher {
         self.last_seq = seq;
         let mut clipboard = Clipboard::new().ok()?;
         let Ok(text) = clipboard.get_text() else {
-            self.picture_copied = clipboard.get_image().is_ok();
+            self.picture_copied = has_picture(&mut clipboard);
             self.last_synced = None; // the same text again would be news now
             return None;
         };
@@ -88,6 +88,10 @@ impl Watcher {
             return None;
         }
         self.last_synced = Some(text.clone());
+        // A copied file comes with its path as text, which is no use on the phone.
+        if self.clipboard.as_mut().is_some_and(|c| !copied_files(c).is_empty()) {
+            return None;
+        }
         Some(text)
     }
 
@@ -106,16 +110,44 @@ impl Watcher {
     }
 }
 
-/// PNG or JPEG bytes → pixels.
+fn copied_files(c: &mut Clipboard) -> Vec<std::path::PathBuf> {
+    c.get().file_list().unwrap_or_default()
+}
+
+/// Whether what's copied is a picture: one from an app, or a picture file from
+/// the file manager. With several files, the first one counts, as on the Mac.
+pub fn has_picture(c: &mut Clipboard) -> bool {
+    match copied_files(c).first() {
+        Some(file) => image::ImageFormat::from_path(file).is_ok_and(|f| f.reading_enabled()),
+        None => c.get_image().is_ok(),
+    }
+}
+
+/// A picture file's bytes → pixels, the right way up: photos often keep their
+/// rotation as a note beside the pixels.
+fn upright(bytes: &[u8]) -> Result<image::DynamicImage> {
+    use image::ImageDecoder;
+    let mut decoder = image::ImageReader::new(std::io::Cursor::new(bytes)).with_guessed_format()?.into_decoder()?;
+    let turn = decoder.orientation().unwrap_or(image::metadata::Orientation::NoTransforms);
+    let mut picture = image::DynamicImage::from_decoder(decoder)?;
+    picture.apply_orientation(turn);
+    Ok(picture)
+}
+
+/// A picture from the phone → pixels.
 pub fn decode_picture(bytes: &[u8]) -> Result<Picture> {
-    let rgba = image::load_from_memory(bytes)?.into_rgba8();
+    let rgba = upright(bytes)?.into_rgba8();
     let (width, height) = rgba.dimensions();
     Ok(Picture { width, height, rgba: rgba.into_raw() })
 }
 
 /// The picture on this computer's clipboard.
 fn copied_image() -> Result<image::DynamicImage> {
-    let copied = Clipboard::new()?.get_image().map_err(|_| anyhow!("there's no picture on the clipboard"))?;
+    let mut clipboard = Clipboard::new()?;
+    if let Some(file) = copied_files(&mut clipboard).first() {
+        return upright(&std::fs::read(file)?);
+    }
+    let copied = clipboard.get_image().map_err(|_| anyhow!("there's no picture on the clipboard"))?;
     let (w, h) = (copied.width as u32, copied.height as u32);
     let buffer = image::RgbaImage::from_raw(w, h, copied.bytes.into_owned()).context("the picture is damaged")?;
     Ok(image::DynamicImage::ImageRgba8(buffer))
@@ -228,5 +260,22 @@ impl Drop for PhonePictures {
         if let Some(s) = slot.1.take() {
             s.close();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_photo_comes_out_the_right_way_up() {
+        let mut jpeg = Vec::new();
+        image::codecs::jpeg::JpegEncoder::new(&mut jpeg).encode_image(&image::RgbImage::new(40, 20)).unwrap();
+        // The camera's note "turn it a quarter" (EXIF orientation 6), right behind the JPEG's first two bytes.
+        let note = b"\xff\xe1\x00\x22Exif\0\0MM\0\x2a\0\0\0\x08\0\x01\x01\x12\0\x03\0\0\0\x01\0\x06\0\0\0\0\0\0";
+        let photo = [&jpeg[..2], note, &jpeg[2..]].concat();
+        let p = decode_picture(&photo).unwrap();
+        assert_eq!((p.width, p.height), (20, 40));
+        assert_eq!(decode_picture(&jpeg).unwrap().width, 40);
     }
 }

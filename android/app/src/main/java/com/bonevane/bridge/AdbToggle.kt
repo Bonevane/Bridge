@@ -3,7 +3,6 @@ package com.bonevane.bridge
 import android.content.Context
 import android.os.Handler
 import android.os.Looper
-import android.provider.Settings
 import android.util.Log
 
 /**
@@ -16,6 +15,13 @@ import android.util.Log
  */
 object AdbToggle {
     private const val TAG = "Bridge"
+
+    /**
+     * The maker's second switch (see [Brand.debuggingStep]). Without it the
+     * computer can't grant us anything, so the grant proves it's right. Only
+     * Xiaomi's can be read before that.
+     */
+    fun secondSwitchOn(ctx: Context): Boolean = isGranted(ctx) || prop("persist.security.adbinput") == "1"
 
     fun isGranted(ctx: Context): Boolean =
         ctx.checkSelfPermission(android.Manifest.permission.WRITE_SECURE_SETTINGS) ==
@@ -41,7 +47,7 @@ object AdbToggle {
 
     fun set(ctx: Context, enabled: Boolean): Boolean {
         val ok = runCatching {
-            Settings.Global.putInt(ctx.contentResolver, Settings.Global.ADB_ENABLED, if (enabled) 1 else 0)
+            DebugSwitch.put(ctx, DebugSwitch.USB, if (enabled) 1 else 0); true
         }.getOrElse { Log.e(TAG, "adb_enabled write failed", it); false }
         Log.i(TAG, "adb_enabled=${if (enabled) 1 else 0} ok=$ok")
         TunnelState.log("USB debugging ${if (enabled) "on" else "off"}: ${if (ok) "ok" else "FAILED"}")

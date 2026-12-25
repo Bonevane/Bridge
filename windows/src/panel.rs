@@ -207,6 +207,7 @@ impl App {
 
     pub fn quit(&mut self) {
         self.disconnect();
+        crate::usb::close_network();
         let _ = slint::quit_event_loop();
     }
 

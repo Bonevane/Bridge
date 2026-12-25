@@ -7,9 +7,9 @@ The relay only passes on encrypted data it can't read. This script
  - counts the phones and computers that connected each day. It stores a scrambled
    form of each device's public key, never an address or a name.
 
-See the numbers:  fly ssh console -a <app> -C "python3 /gate.py stats"
+See the numbers:  ./stats.sh
 """
-import hashlib, http.server, json, os, re, secrets, signal, socket, subprocess, sys, threading, time, urllib.request
+import collections, hashlib, http.server, json, os, re, secrets, signal, socket, subprocess, sys, threading, time, urllib.request
 
 DATA = os.environ.get("DATA", "/data/usage.json")
 LIMIT = float(os.environ.get("LIMIT_GB", "50")) * 1e9
@@ -78,12 +78,22 @@ class ClosedSign(http.server.ThreadingHTTPServer):
 
 
 def stats():
+    """Phones keep their key, so one that came back on another day is surely a phone. One seen on a
+    single day may be a new phone, or a computer from before 0.4.0: those take a new key each time."""
     state = load()
+    days = sorted(state["days"].items())
+    times = collections.Counter(p for _, v in days for p in v["phones"])
+    def count(those):
+        phones = {p for _, v in those for p in v["phones"]}
+        back = sum(times[p] > 1 for p in phones)
+        return f"{back:4} phones that came back, {len(phones) - back:4} seen on one day only"
+    week = time.strftime("%Y-%m-%d", time.gmtime(time.time() - 6 * 86400))
+    print(f"last 7 days {count([x for x in days if x[0] >= week])}")
     for m, b in sorted(state["months"].items()):
-        phones = {p for d, v in state["days"].items() if d.startswith(m) for p in v["phones"]}
-        print(f"{m}: {len(phones)} phones, {b / 1e9:.2f} GB of {LIMIT / 1e9:.0f} GB")
-    for d, v in sorted(state["days"].items())[-14:]:
-        print(f"  {d}: {len(v['phones'])} phones, {v['computers']} computer connections")
+        print(f"{m}     {count([x for x in days if x[0].startswith(m)])}, {b / 1e9:.2f} GB of {LIMIT / 1e9:.0f} GB")
+    for d, v in days[-14:]:
+        print(f"{d}  {count([(d, v)])}, {v['computers']} computer connections")
+    print("Seen on one day only: new phones, or computers from before 0.4.0 (a new one each time they connect).")
 
 
 def main():

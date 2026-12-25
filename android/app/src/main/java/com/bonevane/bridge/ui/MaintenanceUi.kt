@@ -319,6 +319,10 @@ private fun KeyForeverRow(tick: Int) {
 @Composable
 internal fun AppsWhileLockedRow(tick: Int) {
     val context = LocalContext.current
+    if (!Prefs.canOpenWhileLocked) {
+        BaseRow(Icons.Rounded.LockOpen, "Open apps while locked", "Needs Android 13 or newer")
+        return
+    }
     var on by remember(tick) { mutableStateOf(Prefs.appsWhileLocked(context)) }
     ConfirmedSwitch(
         icon = Icons.Rounded.LockOpen,

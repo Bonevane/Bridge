@@ -24,8 +24,10 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Bluetooth
+import androidx.compose.material.icons.rounded.BluetoothDisabled
 import androidx.compose.material.icons.rounded.Cable
 import androidx.compose.material.icons.rounded.CheckCircle
+import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.Laptop
 import androidx.compose.material.icons.rounded.RadioButtonUnchecked
 import androidx.compose.material.icons.rounded.Smartphone
@@ -54,8 +56,11 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
 import com.bonevane.bridge.Access
 import com.bonevane.bridge.AdbToggle
+import com.bonevane.bridge.Brand
 import com.bonevane.bridge.Prefs
 import com.bonevane.bridge.TunnelState
+import com.bonevane.bridge.bluetoothIsOn
+import com.bonevane.bridge.turnOnBluetooth
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
@@ -66,15 +71,20 @@ import kotlinx.coroutines.withContext
  * "Continue without these?" when something looks missing.
  */
 @Composable
-internal fun SetupScreen(tick: Int, accessItems: List<Access>, onGrant: (Access) -> Unit, onDone: () -> Unit) {
+internal fun SetupScreen(tick: Int, accessItems: List<Access>, onGrant: (Access) -> Unit, onCopyTicket: () -> Unit, onDone: () -> Unit) {
     val context = LocalContext.current
     var step by rememberSaveable { mutableIntStateOf(1) }
     var asking by remember { mutableStateOf(false) }
-    val missing = accessItems.filter { !it.granted }
+    var noCable by remember { mutableStateOf(false) }
+    // Only Xiaomi says whether its background switch is on; elsewhere, having been there will do.
+    val missing = accessItems.filter { !it.granted && !(it.id == "autostart" && !Access.isXiaomi() && Prefs.accessOpened(context, it.id)) }
     val cable = rememberCable(tick)
     BackHandler(enabled = step > 1) { step-- }
     // Set up from the computer: nothing left to do here.
     LaunchedEffect(step, cable.trusted) { if (step == 2 && cable.trusted) step = 3 }
+    // Paired with a ticket instead, and linked.
+    val linked = TunnelState.linkedComputers.isNotEmpty()
+    LaunchedEffect(tick, linked) { if (step == 2 && linked && !cable.started) step = 3 }
 
     Scaffold(topBar = { CenterAlignedTopAppBar(title = { Wordmark() }) }) { insets ->
         Column(Modifier.padding(insets).fillMaxSize().padding(horizontal = 24.dp)) {
@@ -88,7 +98,7 @@ internal fun SetupScreen(tick: Int, accessItems: List<Access>, onGrant: (Access)
                         Section { accessItems.forEach { access -> item { AccessRow(access, tick, onGrant) } } }
                     }
                     2 -> PlugIn(cable)
-                    else -> Finished(tick)
+                    else -> Finished(tick, cable, accessItems, onGrant)
                 }
                 Spacer(Modifier.height(16.dp))
             }
@@ -96,13 +106,26 @@ internal fun SetupScreen(tick: Int, accessItems: List<Access>, onGrant: (Access)
                 1 -> Big("Next") { if (missing.isEmpty()) step = 2 else asking = true }
                 2 -> {
                     Big("Waiting for your computer", enabled = false) {}
-                    TextButton(onClick = onDone, modifier = Modifier.fillMaxWidth().padding(bottom = 8.dp)) { Text("Skip for now") }
+                    Row(Modifier.fillMaxWidth().padding(bottom = 8.dp), horizontalArrangement = Arrangement.SpaceEvenly) {
+                        TextButton(onClick = { noCable = true }) { Text("No cable?") }
+                        TextButton(onClick = onDone) { Text("Skip for now") }
+                    }
                 }
                 else -> Big("Done", onClick = onDone)
             }
         }
     }
 
+    if (noCable) Sheet("Without a cable", onDismiss = { noCable = false }) {
+        Text("Notifications work, and copying from the computer to this phone. Mirroring needs the cable once.",
+             style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        Section(color = MaterialTheme.colorScheme.surfaceContainerHighest) {
+            item {
+                ActionRow(Icons.Rounded.ContentCopy, "Copy a ticket", "Send it to your computer and paste it in Bridge there",
+                          onClick = { onCopyTicket(); noCable = false }, trailing = Icons.Rounded.ContentCopy)
+            }
+        }
+    }
     if (asking) AlertDialog(
         onDismissRequest = { asking = false },
         title = { Text(if (missing.size == 1) "Continue without this?" else "Continue without these?") },
@@ -146,6 +169,9 @@ private class Cable {
     var plugged by mutableStateOf(false)
     var started by mutableStateOf(false)
     var trusted by mutableStateOf(false)
+    var bluetooth by mutableStateOf(true)
+    /** The maker's second switch for USB debugging (see [Brand.debuggingStep]). */
+    var security by mutableStateOf(false)
 }
 
 @Composable
@@ -155,7 +181,9 @@ private fun rememberCable(tick: Int): Cable {
     LaunchedEffect(tick) {
         while (true) {
             cable.debugging = withContext(Dispatchers.IO) { AdbToggle.isEnabled(context) }
+            if (Brand.current.debuggingStep != null) cable.security = withContext(Dispatchers.IO) { AdbToggle.secondSwitchOn(context) }
             cable.plugged = usbConnected(context)
+            cable.bluetooth = bluetoothIsOn(context)
             cable.started = Prefs.shellArmedUntil(context) > System.currentTimeMillis() || Prefs.setupDone(context)
             cable.trusted = Prefs.setupDone(context) && Prefs.adbKeyAuthorized(context) && !Prefs.keyLost(context)
             delay(1_000)
@@ -170,22 +198,34 @@ private fun usbConnected(context: Context): Boolean = runCatching {
         ?.getBooleanExtra("connected", false) == true
 }.getOrDefault(false)
 
+private fun openDeveloperOptions(context: Context) {
+    // Xiaomi, or a phone without Developer options yet: its own settings are the next best place.
+    runCatching { context.startActivity(Intent(Settings.ACTION_APPLICATION_DEVELOPMENT_SETTINGS)) }
+        .recoverCatching { context.startActivity(Intent(Settings.ACTION_DEVICE_INFO_SETTINGS)) }
+}
+
 @Composable
 private fun ColumnScope.PlugIn(cable: Cable) {
     val context = LocalContext.current
     Heading("Plug in, just this once", "After this, everything is wireless.")
     Devices(Icons.Rounded.Cable)
-    Todo(cable.debugging, if (cable.debugging) "USB debugging on" else "Turn on USB debugging",
-         "In Developer options. If you don't have them: Settings, About phone, tap Build number 7 times") {
-        // Xiaomi, or a phone without Developer options yet: its own settings are the next best place.
-        runCatching { context.startActivity(Intent(Settings.ACTION_APPLICATION_DEVELOPMENT_SETTINGS)) }
-            .recoverCatching { context.startActivity(Intent(Settings.ACTION_DEVICE_INFO_SETTINGS)) }
+    Todo(cable.bluetooth, if (cable.bluetooth) "Bluetooth on" else "Turn on Bluetooth", "It links this phone to your computer") {
+        turnOnBluetooth(context)
     }
-    if (Access.isXiaomi()) Todo(AdbToggle.isGranted(context), "Turn on USB debugging (Security settings)",
-         "Just below it. Xiaomi asks for a SIM and a Mi account", null)
+    Todo(cable.debugging, if (cable.debugging) "USB debugging on" else "Turn on USB debugging",
+         if (Brand.current == Brand.SAMSUNG) "In Developer options. If it's greyed out, turn off Auto Blocker first"
+         else "In Developer options. If you don't have them: Settings, About phone, tap Build number 7 times") { openDeveloperOptions(context) }
+    Brand.current.debuggingStep?.let { (what, where) ->
+        Todo(cable.security, if (cable.security && Access.isXiaomi()) "USB debugging (Security settings) on" else what, where) { openDeveloperOptions(context) }
+    }
     Todo(cable.plugged, if (cable.plugged) "Cable connected" else "Connect the cable", null, null)
-    Todo(cable.started, "Click Set Up on your computer", null, null)
-    Todo(cable.trusted, "Tap Allow when Android asks", "Tick “Always allow from this computer” too", null)
+    Todo(cable.started, "Continue on your computer", "In Bridge there", null)
+    Todo(cable.trusted, "Tap Allow when Android asks", when (TunnelState.keyAsk) {
+        "again" -> "It was allowed only once. Again, and tick “Always allow from this computer”"
+        "once" -> "It was allowed only once. Set up again on the computer, and tick “Always allow”"
+        "refused" -> "It wasn't allowed. Try again on the computer"
+        else -> "Tick “Always allow from this computer” too"
+    }, null)
 }
 
 @Composable
@@ -221,13 +261,27 @@ private fun Devices(joinedBy: ImageVector) {
 // MARK: - Done
 
 @Composable
-private fun ColumnScope.Finished(tick: Int) {
+private fun ColumnScope.Finished(tick: Int, cable: Cable, accessItems: List<Access>, onGrant: (Access) -> Unit) {
     @Suppress("UNUSED_VARIABLE") val t = tick
-    Heading("You can unplug now", "Click Mirror Phone on your computer to try it.")
+    if (cable.trusted) Heading("You can unplug now", "Click Mirror Phone on your computer to try it.")
+    else Heading("You're linked", "Plug in once, later, to mirror this phone too.")
     Devices(Icons.Rounded.Bluetooth)
     val linked = TunnelState.linkedComputers
     Section {
-        if (linked.isEmpty()) item { BaseRow(Icons.Rounded.Laptop, "Linking to your computer", "If it asks to pair over Bluetooth, accept") }
+        // What stands in the way of the link, if this phone knows of something.
+        val denied = accessItems.firstOrNull { it.id == "nearby" && !it.granted }
+        if (linked.isEmpty()) item {
+            when {
+                denied != null -> ActionRow(Icons.Rounded.BluetoothDisabled, "Bluetooth isn't allowed yet", denied.without, onClick = { onGrant(denied) })
+                !cable.bluetooth -> {
+                    val context = LocalContext.current
+                    ActionRow(Icons.Rounded.BluetoothDisabled, "Bluetooth is off", "Turn it on to link your computer", onClick = {
+                        turnOnBluetooth(context)
+                    })
+                }
+                else -> BaseRow(Icons.Rounded.Laptop, "Linking to your computer", "Turn on Bluetooth there too. If it asks to pair, accept")
+            }
+        }
         linked.forEach { name ->
             item {
                 BaseRow(Icons.Rounded.Laptop, name, null) {

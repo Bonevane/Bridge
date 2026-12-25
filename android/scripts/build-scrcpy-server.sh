@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
 # Builds scrcpy's server (Apache-2.0, https://github.com/Genymobile/scrcpy),
 # the part that captures the screen and sound and injects input on the phone.
-# With one change of ours (scrcpy-server.patch): with "Mute the phone" on,
-# alarms, calls and notification sounds stay on the phone.
+# With changes of ours (scrcpy-server.patch): with "Mute the phone" on, alarms,
+# calls and notification sounds stay on the phone; the bit rate can change while
+# the video runs; an app's own screen draws straight into the video (ScreenDoor.kt).
 #
 # It is a dex jar, but we ship it under a .so name so Android extracts it to
 # disk at install time (same trick as dumbpipe) where the shell-uid daemon can

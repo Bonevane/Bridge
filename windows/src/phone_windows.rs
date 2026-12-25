@@ -401,7 +401,7 @@ impl App {
                     self.drop_view(id);
                     self.phone_window.global::<AppsState>().set_status("".into());
                     self.phone_window.global::<AppsState>().set_problem(if e.contains("phone locked") {
-                        format!("Couldn't open {name}: unlock your phone first. To skip that, turn on \"Open apps while locked\" in Bridge on the phone.").into()
+                        format!("Couldn't open {name}: unlock your phone first. To skip that, turn on \"Open apps while locked\" in Bridge on the phone (Android 13+).").into()
                     } else if e.contains(FULL) {
                         too_many_apps(&name).into()
                     } else {
@@ -745,6 +745,13 @@ impl App {
                     SessionEvent::Device(_) => {}
                     SessionEvent::Clipboard(text) => copied = Some(text),
                     SessionEvent::Log(line) => lines.push(line),
+                    SessionEvent::PhoneDark => {
+                        v.window.set_note("Your phone's screen is off. If this stays black, wake the phone.".into());
+                        let w = v.window.as_weak();
+                        slint::Timer::single_shot(Duration::from_secs(10), move || {
+                            if let Some(w) = w.upgrade() { w.set_note("".into()); }
+                        });
+                    }
                     SessionEvent::Ended(why) => match &v.app {
                         Some((package, _)) if v.shown => apps_ended.push((v.stream, package.clone(), why)),
                         _ => ended = Some(why),
@@ -1178,7 +1185,7 @@ impl App {
                 let place = self.download_dir().file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
                 self.end_transfer(format!("{what} saved to {place}"));
                 self.log("files", &format!("{} shared file(s) saved", saved.len()));
-                notify::show("Bridge", "From your phone", &format!("{what} saved to {place}"));
+                notify::show_saved(&format!("{what} saved to {place}"), &self.download_dir(), self.events_tx.clone());
             }
             Err(e) => {
                 self.log("files", &format!("shared files: {e}"));

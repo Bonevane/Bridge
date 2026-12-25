@@ -2,6 +2,9 @@ package com.bonevane.bridge
 
 import android.os.Handler
 import android.os.Looper
+import java.time.LocalDateTime
+import java.time.format.DateTimeFormatter
+import java.util.Locale
 import java.util.concurrent.CopyOnWriteArrayList
 
 /**
@@ -39,6 +42,14 @@ object TunnelState {
     @Volatile var bluetoothOff = false
         set(value) { if (field != value) { field = value; notifyListeners() } }
 
+    /**
+     * How Android's "Allow USB debugging?" for Bridge's own key is going, for
+     * this screen and the computer that's setting up: "asking", "again" (it was
+     * allowed, but only for once), "once" (and so it stayed), "refused", or "".
+     */
+    @Volatile var keyAsk = ""
+        set(value) { if (field != value) { field = value; notifyListeners() } }
+
     /** When the Mac last said anything, and how many streams it has open now. */
     @Volatile var lastMacContact = 0L
     val openStreams = java.util.concurrent.atomic.AtomicInteger(0)
@@ -59,6 +70,7 @@ object TunnelState {
         notifyListeners()
     }
 
+    private val CLOCK = DateTimeFormatter.ofPattern("MM-dd HH:mm:ss", Locale.ROOT)
     private val TICKET = Regex("endpoint[a-z0-9]{20,}")
 
     fun log(raw: String) {
@@ -67,7 +79,7 @@ object TunnelState {
         val line = raw.replace(TICKET, "endpoint… (hidden)")
         android.util.Log.i("Bridge", line) // also visible via `adb logcat -s Bridge`
         synchronized(lines) {
-            lines.addLast(line)
+            lines.addLast("${LocalDateTime.now().format(CLOCK)} $line")
             while (lines.size > 200) lines.removeFirst()
         }
         notifyListeners()

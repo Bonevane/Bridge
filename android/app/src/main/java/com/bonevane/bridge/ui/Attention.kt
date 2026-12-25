@@ -3,7 +3,6 @@
 
 package com.bonevane.bridge.ui
 
-import android.bluetooth.BluetoothAdapter
 import android.content.Context
 import android.content.Intent
 import android.net.Uri
@@ -33,6 +32,7 @@ import androidx.compose.material.icons.rounded.KeyOff
 import androidx.compose.material.icons.rounded.Notifications
 import androidx.compose.material.icons.rounded.PowerSettingsNew
 import androidx.compose.material.icons.rounded.RestartAlt
+import androidx.compose.material.icons.rounded.WifiTethering
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Icon
@@ -56,6 +56,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
+import com.bonevane.bridge.turnOnBluetooth
 import com.bonevane.bridge.Access
 import com.bonevane.bridge.Health
 import com.bonevane.bridge.KeyKeeper
@@ -105,6 +106,10 @@ internal fun attention(
             "nolistener", true, Icons.Rounded.Notifications, "Notifications stopped", "Android isn't passing them on",
             "Fix", "Notifications are back",
         ) { runFix(context, Health.Fix.LISTENER) }
+        "adbblocked" -> out += Attention(
+            "adbblocked", true, Icons.Rounded.WifiTethering, "Turn on Wireless debugging", "Android wants you to do it, on Wi-Fi",
+            "Open", "Ready", if (helper.starting) "Starting" else null,
+        ) { runFix(context, Health.Fix.WIRELESS_DEBUGGING) }
         "keycheck", "keyexp" -> {
             val days = issue.code.substringAfter(':', "").toIntOrNull()
             out += Attention(
@@ -133,9 +138,7 @@ internal fun attention(
         "bluetooth", false, Icons.Rounded.BluetoothDisabled, "Bluetooth is off", "Nothing can sync",
         "Turn on", "Bluetooth is on",
     ) {
-        runCatching {
-            context.startActivity(Intent(BluetoothAdapter.ACTION_REQUEST_ENABLE).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
-        }
+        turnOnBluetooth(context)
     }
     access("nearby")?.let {
         out += Attention("nearby", false, Icons.Rounded.BluetoothDisabled, "Nearby devices is off",
@@ -149,7 +152,7 @@ internal fun attention(
     // with the phone and may be waiting for Wi-Fi. Not when Bridge is Off or
     // paused: then a stopped helper is what was asked for.
     val paused = Prefs.pausedUntil(context) > System.currentTimeMillis()
-    val canStart = setUp && !Prefs.keyLost(context) && !paused
+    val canStart = setUp && !Prefs.keyLost(context) && !Prefs.needsWirelessDebugging(context) && !paused
     if (mode != Mode.OFF && canStart && ((Prefs.keepReady(context) && helper.alive == false) || helper.starting)) {
         out += Attention("helper", false, Icons.Rounded.RestartAlt, "Not ready yet",
                          if (helper.failed) "Connect to Wi-Fi, then try again" else "Usually after a restart",
@@ -168,8 +171,9 @@ internal fun attention(
                          "Links may drop", "Allow", "Battery is unrestricted") { onGrant(it) }
     }
     access("autostart")?.takeUnless { Prefs.accessOpened(context, it.id) }?.let {
-        out += Attention("autostart", false, Icons.Rounded.RestartAlt, "Autostart is off",
-                         "Bridge can't run in the background", "Turn on", "Autostart is on") { onGrant(it) }
+        out += Attention("autostart", false, Icons.Rounded.RestartAlt, if (Access.isXiaomi()) "${it.name} is off" else "Check ${it.name}",
+                         if (Access.isXiaomi()) "Bridge can't run in the background" else "The phone may stop Bridge",
+                         if (Access.isXiaomi()) "Turn on" else "Open", "${it.name} is on") { onGrant(it) }
     }
     access("status")?.takeUnless { Prefs.accessOpened(context, it.id) }?.let {
         out += Attention("status", false, Icons.Rounded.Notifications, "Status is hidden",

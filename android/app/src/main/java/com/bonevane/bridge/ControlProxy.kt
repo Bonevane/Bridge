@@ -129,7 +129,12 @@ class ControlProxy(private val ctx: Context) {
                 if (TunnelState.openStreams.decrementAndGet() == 0) TunnelService.current?.holdWifiAwake(false)
                 return
             }
-            start = head + (line + "\n").toByteArray()
+            // Before Android 14 an app's screen can't be kept awake while the phone's own is off, so it
+            // may stay black; the computer says so (see the helper's "dark").
+            val dark = app != null && android.os.Build.VERSION.SDK_INT < 34 &&
+                ctx.getSystemService(android.hardware.display.DisplayManager::class.java)
+                    .getDisplay(android.view.Display.DEFAULT_DISPLAY)?.state != android.view.Display.STATE_ON
+            start = head + (line + (if (dark) " bridge_dark=1" else "") + "\n").toByteArray()
         }
         app?.let(LockGate::opened)
         if (video && TunnelState.videoStreams.incrementAndGet() == 1) TunnelState.notifyListeners()
@@ -232,11 +237,11 @@ class ControlProxy(private val ctx: Context) {
                 reply("OK session over")
                 TunnelService.endSession(ctx, "A computer (over the tunnel)")
             }
-            "LOCKDOWN" -> reply("OK " + DaemonManager.stop(ctx, force = true))
+            "LOCKDOWN" -> reply(outcome(DaemonManager.stop(ctx, force = true)))
             "PAUSE" -> {
                 val minutes = line.substringAfter(' ', "15").trim().toIntOrNull() ?: 15
                 val policy = TunnelService.current?.policy
-                reply("OK " + (policy?.pause(minutes) ?: DaemonManager.stop(ctx, force = true)))
+                reply(outcome(policy?.pause(minutes) ?: DaemonManager.stop(ctx, force = true)))
             }
             "RESUME" -> { TunnelService.current?.policy?.resume(); reply("OK resuming") }
             "MODE" -> {   // MODE keep | MODE lock: the Mac mirrors the user's setting
@@ -284,4 +289,7 @@ class ControlProxy(private val ctx: Context) {
             else -> reply("ERR unknown command")
         }
     }
+
+    /** What [DaemonManager.stop] says, as a reply. */
+    private fun outcome(said: String) = (if (said.startsWith("couldn't")) "ERR " else "OK ") + said
 }

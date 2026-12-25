@@ -190,9 +190,13 @@ async fn attempt(
     stop: &mut watch::Receiver<bool>,
 ) -> Result<()> {
     let adapter = default_adapter().await?;
-    let device = tokio::select! {
-        found = find_phone(&adapter, secret) => found?,
-        _ = stop.changed() => return Ok(()),
+    let device = loop {
+        // Started afresh now and then: a scan can go quiet for good, after the
+        // computer slept for one.
+        tokio::select! {
+            found = timeout(Duration::from_secs(120), find_phone(&adapter, secret)) => if let Ok(found) = found { break found? },
+            _ = stop.changed() => return Ok(()),
+        }
     };
     // Stopping cancels the link wherever it has got to (connecting can take
     // 20 s), and the disconnect after it always runs.
@@ -264,10 +268,9 @@ async fn run_link(
         timeout(Duration::from_secs(20), device.connect()).await.context("connecting timed out")?.context("connecting")?;
     }
     let (tx, rx) = timeout(Duration::from_secs(20), characteristics(device)).await.context("finding the Bridge service timed out")??;
-    let notifications = tx.notify().await.context("subscribing")?;
-    pin_mut!(notifications);
     let changes = device.events().await?;
     pin_mut!(changes);
+    let mut notifications = listen(&tx).await.context("subscribing")?;
     // Chunk to the negotiated MTU rather than the 20-byte minimum. Asking
     // takes the write socket for a moment; writes then go through BlueZ.
     let mtu_payload = rx.write_io().await.map(|w| w.mtu().saturating_sub(3).clamp(20, 500)).unwrap_or(20);
@@ -371,6 +374,24 @@ async fn run_link(
                     }
                 }
             }
+        }
+    }
+}
+
+/// Subscribes to what the phone sends. BlueZ hands over a socket that already
+/// holds whatever arrived. Its other way (StartNotify) only starts listening
+/// after subscribing, and could miss the phone's first message, the challenge.
+async fn listen(tx: &Characteristic) -> Result<futures::stream::LocalBoxStream<'_, Vec<u8>>> {
+    match tx.notify_io().await {
+        Ok(socket) => Ok(futures::stream::unfold(socket, |socket| async move {
+            // Empty: BlueZ closed it, the phone is gone.
+            let message = socket.recv().await.ok().filter(|m| !m.is_empty())?;
+            Some((message, socket))
+        })
+        .boxed_local()),
+        Err(e) => {
+            crate::log!("bluetooth", "no notification socket ({e}); subscribing the other way");
+            Ok(tx.notify().await?.boxed_local())
         }
     }
 }

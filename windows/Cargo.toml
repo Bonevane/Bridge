@@ -1,6 +1,6 @@
 [package]
 name = "bridge-windows"
-version = "0.4.0"
+version = "0.4.1"
 edition = "2021"
 description = "Bridge for Windows and Linux: your Android phone on your PC"
 license = "Apache-2.0"
@@ -60,6 +60,10 @@ windows = { version = "0.58", features = [
     "Win32_System_Com",
     "Win32_System_Registry",
     "Win32_System_SystemInformation",
+    "Win32_System_LibraryLoader",
+    "Win32_Graphics_Imaging",
+    "Win32_UI_Shell",
+    "Win32_UI_Shell_Common",
     "Win32_System_JobObjects",
     "Win32_Storage_FileSystem",
     "UI_Notifications",

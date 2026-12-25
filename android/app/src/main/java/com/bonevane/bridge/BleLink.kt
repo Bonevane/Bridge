@@ -465,6 +465,8 @@ class BleLink(private val context: Context) {
                 // The phone app's version and its updater's state ("avail:0.3.2",
                 // "dl:0.3.2:45"…), so a computer can show and drive the update.
                 " ver=${Updater.currentVersion(context)}" +
+                // Android's API level: some things need 13 (33).
+                " sdk=${android.os.Build.VERSION.SDK_INT}" +
                 " upd=${Updater.statusCode()}" +
                 // What's wrong, as short codes the computers word themselves
                 // (see Health): "issues=keylost,battery", or empty.
@@ -590,6 +592,20 @@ class BleLink(private val context: Context) {
             peer.sending.set(false)
             if (synchronized(peer.outbox) { peer.outbox.isNotEmpty() }) pump(peer)
         }
+    }
+
+    /**
+     * Says it again if there's no answer. Linux may start listening a moment
+     * after it has subscribed and miss the first one, and then both sides
+     * waited until the computer gave up.
+     */
+    private fun challengeAgain(peer: Peer, nonce: String, time: Int) {
+        main.postDelayed({
+            if (peers[peer.device] !== peer || peer.verified || peer.pendingNonce != nonce) return@postDelayed
+            TunnelState.log("Bluetooth: no answer from the ${peer.label} yet; challenging it again ($time)")
+            sendTo(peer, TYPE_AUTH, "challenge $nonce")
+            if (time < 5) challengeAgain(peer, nonce, time + 1)
+        }, 3_000)
     }
 
     private fun packetSize(device: BluetoothDevice, mtu: Int) {
@@ -786,6 +802,7 @@ class BleLink(private val context: Context) {
                     val nonce = Pairing.nonce()
                     peer.pendingNonce = nonce
                     sendTo(peer, TYPE_AUTH, "challenge $nonce")
+                    challengeAgain(peer, nonce, 1)
                 }
             }
 
@@ -1076,4 +1093,17 @@ class BleLink(private val context: Context) {
             "android.permission.BLUETOOTH_CONNECT",
         ).all { context.checkSelfPermission(it) == PackageManager.PERMISSION_GRANTED }
     }
+}
+
+/** Whether this phone's Bluetooth is on. A phone without it has nothing to turn on: true. */
+fun bluetoothIsOn(ctx: Context): Boolean =
+    runCatching { ctx.getSystemService(BluetoothManager::class.java)?.adapter?.isEnabled }.getOrNull() != false
+
+/**
+ * Android's own "turn on Bluetooth?" question, since an app may not switch it
+ * on by itself. It needs the Bluetooth permission; without that, the settings.
+ */
+fun turnOnBluetooth(ctx: Context) {
+    fun open(action: String) = runCatching { ctx.startActivity(Intent(action).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)) }
+    open(android.bluetooth.BluetoothAdapter.ACTION_REQUEST_ENABLE).onFailure { open(android.provider.Settings.ACTION_BLUETOOTH_SETTINGS) }
 }

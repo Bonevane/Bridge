@@ -41,7 +41,7 @@ class TicketProvider : ContentProvider() {
         // daemon=1 only if the helper answers *with this secret*: a leftover
         // helper from an older install holds the port but is useless to us.
         val daemon = DaemonManager.probe() != null
-        return MatrixCursor(arrayOf("ticket", "ready", "status", "secret", "keyOk", "daemon")).apply {
+        return MatrixCursor(arrayOf("ticket", "ready", "status", "secret", "keyOk", "daemon", "keyAsk", "bt")).apply {
             addRow(arrayOf<Any>(ticket, if (TunnelState.ready) 1 else 0, TunnelState.status,
                                 // A key adbd has since refused is not OK: reporting it as
                                 // trusted made Set up over USB skip re-approving it.
@@ -49,7 +49,8 @@ class TicketProvider : ContentProvider() {
                                 // a key adbd still trusts is silent, so erring this way is free.
                                 Prefs.pairSecret(ctx), if (Prefs.adbKeyAuthorized(ctx) && !Prefs.keyLost(ctx) &&
                                     (KeyKeeper.expiresAt(ctx) ?: Long.MAX_VALUE) > System.currentTimeMillis()) 1 else 0,
-                                if (daemon) 1 else 0))
+                                if (daemon) 1 else 0, TunnelState.keyAsk,
+                                if (bluetoothIsOn(ctx)) 1 else 0))
         }
     }
 
@@ -67,6 +68,9 @@ class TicketProvider : ContentProvider() {
                 Prefs.setShellArmedUntil(ctx, System.currentTimeMillis() + 10 * 60_000)
                 android.os.Bundle().apply { putString("result", "armed") }
             }
+            // Between an app's screen and its video, both the helper's (see ScreenDoor).
+            "screen-put" -> { extras?.getBinder("door")?.let { ScreenDoor.put(arg.orEmpty(), it) }; android.os.Bundle() }
+            "screen-get" -> android.os.Bundle().apply { putBinder("door", ScreenDoor.get(arg.orEmpty())) }
             else -> null
         }
     }

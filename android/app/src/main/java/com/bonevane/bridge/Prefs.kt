@@ -117,6 +117,18 @@ object Prefs {
     fun setKeepReady(ctx: Context, on: Boolean, at: Long = System.currentTimeMillis()) =
         prefs(ctx).edit().putBoolean("keepReady", on).putLong("keepReadyAt", at).apply()
 
+    /** Android refused to let the app change debugging settings (see [DebugSwitch]). */
+    fun debugRefused(ctx: Context): Boolean = prefs(ctx).getBoolean("debugRefused", false)
+    fun setDebugRefused(ctx: Context, on: Boolean) {
+        if (debugRefused(ctx) != on) prefs(ctx).edit().putBoolean("debugRefused", on).apply()
+    }
+
+    /** The helper couldn't start because of that: wireless debugging has to be switched on by hand. */
+    fun needsWirelessDebugging(ctx: Context): Boolean = prefs(ctx).getBoolean("needsWirelessDebugging", false)
+    fun setNeedsWirelessDebugging(ctx: Context, on: Boolean) {
+        if (needsWirelessDebugging(ctx) != on) prefs(ctx).edit().putBoolean("needsWirelessDebugging", on).apply()
+    }
+
     /** "Pause for banking": USB debugging stays off until this time (epoch ms). */
     fun pausedUntil(ctx: Context): Long = prefs(ctx).getLong("pausedUntil", 0)
     fun setPausedUntil(ctx: Context, t: Long) = prefs(ctx).edit().putLong("pausedUntil", t).apply()
@@ -156,6 +168,10 @@ object Prefs {
     fun accessOpened(ctx: Context, id: String): Boolean = prefs(ctx).getBoolean("opened.$id", false)
     fun setAccessOpened(ctx: Context, id: String) = prefs(ctx).edit().putBoolean("opened.$id", true).apply()
 
+    /** This install was counted (see [Report]). */
+    fun installCounted(ctx: Context) = prefs(ctx).getBoolean("installCounted", false)
+    fun setInstallCounted(ctx: Context) = prefs(ctx).edit().putBoolean("installCounted", true).apply()
+
     /** Whether the user has ever gone through setup (a ticket exists and a computer granted the permission). */
     fun setupDone(ctx: Context): Boolean = ticket(ctx) != null && AdbToggle.isGranted(ctx)
 
@@ -175,7 +191,9 @@ object Prefs {
      * "Open apps while locked": computers may open an app in its own window
      * without this phone being unlocked first. Off by default (see [LockGate]).
      */
-    fun appsWhileLocked(ctx: Context): Boolean = prefs(ctx).getBoolean("appsWhileLocked", false)
+    fun appsWhileLocked(ctx: Context): Boolean = canOpenWhileLocked && prefs(ctx).getBoolean("appsWhileLocked", false)
+    /** Before Android 13 every screen locks with the phone, an app's own too. */
+    val canOpenWhileLocked = android.os.Build.VERSION.SDK_INT >= 33
     fun setAppsWhileLocked(ctx: Context, on: Boolean) = prefs(ctx).edit().putBoolean("appsWhileLocked", on).apply()
 
     /**

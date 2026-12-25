@@ -120,7 +120,7 @@ pub fn is_newer(a: &str, b: &str) -> bool {
     false
 }
 
-fn agent(redirects: u32) -> ureq::Agent {
+pub(crate) fn agent(redirects: u32) -> ureq::Agent {
     #[cfg_attr(not(windows), allow(unused_mut))]
     let mut builder = ureq::AgentBuilder::new();
     #[cfg(windows)]

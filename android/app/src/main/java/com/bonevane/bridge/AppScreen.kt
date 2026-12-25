@@ -32,7 +32,7 @@ import kotlin.system.exitProcess
  *
  * Started by the helper: AppScreen <width> <height> <dpi> <close the app at the end: 1|0>.
  * Prints "screen <id> <clicks|no-clicks>", then "empty" if the app leaves it, and lives until its input closes, which also happens
- * when the helper dies. The input brings clicks for the app (see AppInput).
+ * when the helper dies. The input brings clicks for the app (see AppInput), and "share" before a video starts (see ScreenDoor).
  */
 object AppScreen {
     /** Android checks that whoever asks is who they say: the shell user is this package. */
@@ -82,6 +82,9 @@ object AppScreen {
         println("screen ${screen.display.displayId} ${if (clicks != null) "clicks" else "no-clicks"}")
         System.out.flush()
 
+        // A video takes the picture from here; without one it goes nowhere again.
+        val door = ScreenDoor { screen.surface = it ?: sink.surface }
+
         stayAwake(context, screen.display.displayId)
         watchForEmpty(screen.display.displayId)
 
@@ -89,6 +92,12 @@ object AppScreen {
             runCatching {
                 while (true) {
                     val line = readlnOrNull() ?: break
+                    if (line == "share") {
+                        runCatching { ScreenDoor.announce(screen.display.displayId, door, if (android.os.Build.VERSION.SDK_INT >= 31) context.attributionSource else null) }
+                            .onSuccess { println("shared") }.onFailure { println("not shared: ${it.cause ?: it}") }
+                        System.out.flush()
+                        continue
+                    }
                     runCatching { clicks?.deliver(line) }.onFailure { println("can't click: ${it.cause ?: it}") }
                 }
             }
@@ -224,15 +233,27 @@ object AppScreen {
         taskManager.javaClass.getMethod("getTasks", int, bool, bool, int)
     }
 
-    private fun tasksOn(display: Int) =
-        (getTasks.invoke(taskManager, 10, false, false, display) as List<*>).filterIsInstance<ActivityManager.RunningTaskInfo>()
+    /** The ids of the tasks on [display]. */
+    private fun tasksOn(display: Int): List<Int> =
+        if (android.os.Build.VERSION.SDK_INT >= 33)
+            (getTasks.invoke(taskManager, 10, false, false, display) as List<*>).filterIsInstance<ActivityManager.RunningTaskInfo>().map { it.taskId }
+        else (stacksOn.invoke(taskService, display) as List<*>).flatMap { stack ->
+            (stack!!.javaClass.getField(if (android.os.Build.VERSION.SDK_INT >= 31) "childTaskIds" else "taskIds").get(stack) as IntArray).toList()
+        }
+
+    // Android 11 and 12 can't list one screen's tasks, only its stacks, which hold them.
+    private val taskService by lazy { Class.forName("android.app.ActivityTaskManager").getMethod("getService").invoke(null)!! }
+    private val stacksOn by lazy {
+        val name = if (android.os.Build.VERSION.SDK_INT >= 31) "getAllRootTaskInfosOnDisplay" else "getAllStackInfosOnDisplay"
+        taskService.javaClass.getMethod(name, Int::class.javaPrimitiveType)
+    }
 
     /** Closes what's on [display], and gives it up to a second to be gone. */
     private fun closeTasks(display: Int) {
-        val remove = taskManager.javaClass.getMethod("removeTask", Int::class.javaPrimitiveType)
+        val remove = taskService.javaClass.getMethod("removeTask", Int::class.javaPrimitiveType)
         for (i in 0 until 10) {
             val left = tasksOn(display).ifEmpty { return }
-            if (i == 0) left.forEach { remove.invoke(taskManager, it.taskId) }
+            if (i == 0) left.forEach { remove.invoke(taskService, it) }
             Thread.sleep(100)
         }
     }
@@ -253,6 +274,14 @@ internal class AppScreens(private val log: (String) -> Unit) {
         fun click(line: String) {
             runCatching { process.outputStream.apply { write("$line\n".toByteArray()); flush() } }
         }
+        private val shared = java.util.concurrent.SynchronousQueue<Boolean>()
+        /** Whether a video can take the picture straight from the screen. Asked each time: the app may have restarted. */
+        @Synchronized
+        fun share(): Boolean {
+            click("share")
+            return shared.poll(2, java.util.concurrent.TimeUnit.SECONDS) == true
+        }
+        fun answered(ok: Boolean) { shared.offer(ok, 1, java.util.concurrent.TimeUnit.SECONDS) }
         fun close() { runCatching { process.outputStream.close() } }
     }
 
@@ -358,17 +387,23 @@ internal class AppScreens(private val log: (String) -> Unit) {
         }
         timer.interrupt()
         if (id == null) error("it said: $said")
+        val screen = Screen(app, id, spec, p, clicks)
         // Keep reading, so it never blocks on something it wants to say.
         Thread {
             runCatching {
                 while (true) {
                     val line = output.readLine() ?: break
-                    if (line.trim() == "empty") appLeft(id, app) else if (line.startsWith("can't")) log("screen $id: $line")
+                    when {
+                        line.trim() == "empty" -> appLeft(id, app)
+                        line.trim() == "shared" -> screen.answered(true)
+                        line.startsWith("not shared") -> { log("screen $id: $line"); screen.answered(false) }
+                        line.startsWith("can't") -> log("screen $id: $line")
+                    }
                 }
             }
         }.apply { isDaemon = true }.start()
         log("made screen $id for $app ($spec, ${if (closeAtEnd) "closes with it" else "goes back to the phone"})")
-        Screen(app, id, spec, p, clicks)
+        screen
     }.onFailure { log("couldn't make a screen for $app: $it") }.getOrNull()
 
     /** Which screens [app] is on, in front or in the background. 0 is the phone's own. */

@@ -1,8 +1,10 @@
 package com.bonevane.bridge
 
 import android.content.Context
+import android.database.ContentObserver
 import android.net.nsd.NsdManager
 import android.net.nsd.NsdServiceInfo
+import android.os.SystemClock
 import android.provider.Settings
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
@@ -35,10 +37,13 @@ object WifiBootstrap {
             error("the phone's helper needs restarting, which needs Wi-Fi or a cable. " +
                   "Either turn Wi-Fi on for a moment, or plug the phone in and use Set Up Over USB.")
         }
-        Settings.Global.putInt(ctx.contentResolver, "adb_wifi_enabled", 1)
+        // Refused, it may still be on: you were asked to do it by hand. Then a
+        // few seconds are plenty to find it.
+        val refused = try { DebugSwitch.put(ctx, SETTING, 1); null } catch (e: DebugSwitch.Refused) { e }
+        val question = NetworkQuestion(ctx)
         try {
-            val port = discoverPort(ctx, timeoutSec = 25)
-                ?: error("wireless debugging port not found (is Wi-Fi on?)")
+            val port = discoverPort(ctx, timeoutSec = if (refused == null) 25 else 6, question)
+                ?: throw refused ?: IllegalStateException("wireless debugging port not found (is Wi-Fi on?)")
             TunnelState.log("Wireless debugging on port $port")
             return AdbClient("127.0.0.1", port, AdbKey.load(ctx)).use {
                 // Every connection tells KeyKeeper how the key is doing: a
@@ -51,11 +56,65 @@ object WifiBootstrap {
                     throw e
                 }
                 KeyKeeper.markUsed(ctx, KeyKeeper.currentWifi(ctx))
-                block(it)
+                if (refused == null) block(it) else {
+                    // This connection is the shell, so it can do what we can't:
+                    // USB debugging on first (adbd stops without either, and the
+                    // helper with it), and wireless debugging off when we're done.
+                    it.shell("[ \"$(settings get global adb_enabled)\" = 1 ] || { settings put global adb_enabled 1; sleep 1; }")
+                    try { block(it) } finally {
+                        runCatching {
+                            it.shell("(exec setsid sh -c 'sleep 2; settings put global adb_wifi_enabled 0' " +
+                                "</dev/null >/dev/null 2>&1) & sleep 1")
+                        }
+                    }
+                }
             }
         } finally {
-            Settings.Global.putInt(ctx.contentResolver, "adb_wifi_enabled", 0)
+            question.close()
+            if (refused == null) runCatching { DebugSwitch.put(ctx, SETTING, 0) }
+                .onFailure { TunnelState.log("Couldn't turn wireless debugging off again: ${it.message}") }
         }
+    }
+
+    private const val SETTING = DebugSwitch.WIFI
+
+    /**
+     * Notices how "Allow wireless debugging on this network?" went, from the
+     * setting alone. While it asks, Android puts the setting back to 0; Allow
+     * makes it 1. MIUI (seen on Android 12) then makes it 0 again as the
+     * question closes, though it does remember the network, so switching it on
+     * once more is all it takes. Cancel leaves it at 0, which is no change.
+     */
+    private class NetworkQuestion(private val ctx: Context) : AutoCloseable {
+        /** Some Androids tell apps 0 whatever it is; then there's nothing to go by. */
+        private val readable = isOn()
+        @Volatile private var askedAt = 0L
+        @Volatile private var allowed = false
+        private var retried = false
+
+        private val observer = object : ContentObserver(null) {
+            override fun onChange(selfChange: Boolean) {
+                val now = SystemClock.elapsedRealtime()
+                if (askedAt == 0L) { if (!isOn()) askedAt = now }
+                else if (now - askedAt > 400) allowed = true     // sooner is Android's own doing, not a finger
+            }
+        }
+
+        init {
+            if (readable) ctx.contentResolver.registerContentObserver(Settings.Global.getUriFor(SETTING), false, observer)
+        }
+
+        private fun isOn() = Settings.Global.getInt(ctx.contentResolver, SETTING, 0) == 1
+
+        /** Switches it on again if it was allowed and then dropped. True if it did, once. */
+        fun retryIfDropped(): Boolean {
+            if (!allowed || retried || isOn()) return false
+            retried = true
+            TunnelState.log("Android switched wireless debugging off right after it was allowed; switching it on again")
+            return runCatching { DebugSwitch.put(ctx, SETTING, 1) }.isSuccess
+        }
+
+        override fun close() { if (readable) ctx.contentResolver.unregisterContentObserver(observer) }
     }
 
     private fun localAddresses(): Set<String> = runCatching {
@@ -73,7 +132,7 @@ object WifiBootstrap {
     }
 
     /** Blocks until the phone's own wireless-debugging service shows up on mDNS. */
-    private fun discoverPort(ctx: Context, timeoutSec: Long): Int? {
+    private fun discoverPort(ctx: Context, timeoutSec: Long, question: NetworkQuestion): Int? {
         val nsd = ctx.getSystemService(NsdManager::class.java)
         val done = CountDownLatch(1)
         var port: Int? = null
@@ -106,7 +165,11 @@ object WifiBootstrap {
             override fun onStopDiscoveryFailed(type: String, code: Int) {}
         }
         nsd.discoverServices(SERVICE_TYPE, NsdManager.PROTOCOL_DNS_SD, listener)
-        done.await(timeoutSec, TimeUnit.SECONDS)
+        fun deadline() = SystemClock.elapsedRealtime() + timeoutSec * 1000
+        var until = deadline()
+        while (!done.await(500, TimeUnit.MILLISECONDS) && SystemClock.elapsedRealtime() < until) {
+            if (question.retryIfDropped()) until = deadline()
+        }
         runCatching { nsd.stopServiceDiscovery(listener) }
         return port
     }

@@ -21,7 +21,7 @@ final class BridgeController: ObservableObject {
 
     // Must match the Android app.
     nonisolated static let phonePackage = "com.bonevane.bridge"
-    static let ticketURI = "content://com.bonevane.bridge.ticket/ticket"
+    nonisolated static let ticketURI = "content://com.bonevane.bridge.ticket/ticket"
 
     @Published var phase: Phase = .idle
     @Published var notice: String?
@@ -352,6 +352,25 @@ final class BridgeController: ObservableObject {
         phase = .failed(Self.friendly(message))
     }
 
+    /// The phone refused what setup has to give Bridge: the switch its maker hides that behind.
+    static func blockedGrant(brand: String) -> String {
+        let what: String
+        switch brand.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+        case "xiaomi", "redmi", "poco": what = "turn on “USB debugging (Security settings)” (Xiaomi asks for a SIM and a Mi account)"
+        case "oppo", "realme", "oneplus": what = "turn on “Disable permission monitoring”"
+        case "meizu": what = "turn off “Flyme payment protection”"
+        default: what = "look for a switch about security or permissions for USB debugging"
+        }
+        return "This phone blocks the last setup step. In its Developer options, \(what), then try again."
+    }
+
+    /// The phone's Android, as an API level; 0 until it has said.
+    @Published var phoneSDK = UserDefaults.standard.integer(forKey: "phoneSDK") {
+        didSet { UserDefaults.standard.set(phoneSDK, forKey: "phoneSDK") }
+    }
+    /// Android 13 or newer, as far as we know: nothing to warn about.
+    var phoneHas13: Bool { phoneSDK >= 33 }
+
     /// Known errors in plain words, with what to do; anything else as it came.
     static func friendly(_ raw: String) -> String {
         let rules: [(String, String)] = [
@@ -407,6 +426,8 @@ final class BridgeController: ObservableObject {
         guard !isBusy, !isConnected, let adb = adbPath() else { return }
         notice = nil
         setupFinished = false
+        setupNote = nil
+        allowedOnce = false
         phase = .working("Looking for your phone")
         let activity = "\(Self.phonePackage)/.MainActivity"
         let startAction = "\(Self.phonePackage).START"
@@ -435,6 +456,13 @@ final class BridgeController: ObservableObject {
                 return
             }
             let usbSerial = chosen.serial
+            // A setup that broke off halfway may have left it open.
+            let port = await background { Shell.run(adb, ["-s", usbSerial, "shell", "getprop", "service.adb.tcp.port"], timeout: 10).output }
+            if (Int(port.trimmingCharacters(in: .whitespacesAndNewlines)) ?? 0) > 0 {
+                appendLog("USB debugging was still open on the network; closing it.")
+                await backToUSB(usbSerial, adb: adb)
+                guard await letBackIn(usbSerial, adb: adb) else { return }
+            }
             appendLog("Setting up \(chosen.name) (\(usbSerial)).")
 
             phase = .working("Starting Bridge on your phone...")
@@ -485,11 +513,12 @@ final class BridgeController: ObservableObject {
                                 "android.permission.WRITE_SECURE_SETTINGS"], timeout: 15)
             }
             if !grant.ok { appendLog(grant.output, source: "adb") }
-            // Xiaomi (MIUI/HyperOS) refuses this unless a second switch is on;
+            // Xiaomi, Oppo and others refuse this unless a second switch is on;
             // without it the phone can't restart its helper, so mirroring
             // would fail later with nothing to say why. Stop and say so now.
             if grant.output.contains("GRANT_RUNTIME_PERMISSIONS") {
-                fail("This phone blocks the last setup step. In Developer options, turn on \"USB debugging (Security settings)\" (Xiaomi asks for a SIM and a Mi account), then Set Up Over USB again.")
+                let brand = await background { Shell.run(adb, ["-s", usbSerial, "shell", "getprop", "ro.product.brand"], timeout: 10).output }
+                fail(Self.blockedGrant(brand: brand))
                 return
             }
 
@@ -507,25 +536,37 @@ final class BridgeController: ObservableObject {
                 phase = .working("Waiting for you to tap Allow on the phone")
                 askingForOwnKey = true
                 defer { askingForOwnKey = false }
+                onNetwork = usbSerial
                 _ = await background { Shell.run(adb, ["-s", usbSerial, "tcpip", "5555"], timeout: 15) }
-                try? await Task.sleep(nanoseconds: 2_500_000_000)     // adbd restarts
+                guard await letBackIn(usbSerial, adb: adb) else { return }     // adbd restarts
+                phase = .working("Waiting for you to tap Allow on the phone")
                 _ = await background {
                     Shell.run(adb, ["-s", usbSerial, "shell", "am", "start", "-n", activity, "-a", "com.bonevane.bridge.AUTHORIZE"], timeout: 10)
                 }
-                var accepted = false
+                var accepted = false, refused = false
                 for _ in 0..<60 {
                     try? await Task.sleep(nanoseconds: 2_000_000_000)
                     let q = await background {
                         Shell.run(adb, ["-s", usbSerial, "shell", "content", "query", "--uri", ticketURI], timeout: 10).output
                     }
-                    if q.contains("keyOk=1") { accepted = true; break }
+                    if q.contains("keyOk=1") { accepted = true; allowedOnce = false; break }
+                    // The phone knows how its own question went (0.4.1 and later).
+                    if q.contains("keyAsk=again") { allowedOnce = true; phase = .working("Waiting for you to tap Allow on the phone") }
+                    if q.contains("keyAsk=refused") { refused = true; break }
+                    if q.contains("keyAsk=once") {
+                        setupNote = "“Always allow” wasn't ticked, so mirroring stops working after the phone restarts. Set up again to fix it."
+                        break
+                    }
                 }
-                _ = await background { Shell.run(adb, ["-s", usbSerial, "usb"], timeout: 15) }     // back to USB-only
-                try? await Task.sleep(nanoseconds: 2_500_000_000)
+                await backToUSB(usbSerial, adb: adb)
+                guard await letBackIn(usbSerial, adb: adb) else { return }
                 if accepted {
                     appendLog("The phone trusts its own key now; later restarts of the helper will work.")
-                } else {
-                    fail("The phone didn't accept the key. Run Set Up Over USB again and tap \"Always allow\" when the phone asks.")
+                } else if refused {
+                    fail("It wasn't allowed on the phone. Try again, and tap Allow when it asks.")
+                    return
+                } else if setupNote == nil {
+                    fail("The phone didn't accept the key. Try again: tick “Always allow”, then tap Allow when it asks.")
                     return
                 }
             }
@@ -563,6 +604,7 @@ final class BridgeController: ObservableObject {
                     Shell.run(adb, ["-s", usbSerial, "shell", "tail -n 3 /data/local/tmp/bridge-daemon.out"], timeout: 10).output
                 }
                 appendLog("The helper didn't come up; its log ends with: \(tail.trimmingCharacters(in: .whitespacesAndNewlines))", source: "adb")
+                setupNote = "Mirroring isn't ready: its helper didn't start on the phone. Unplug it, plug it back in and set up again."
             }
             // Setup switched the phone's tunnel on to mint the ticket; hand it
             // back to whatever mode the user chose (Nearby by default).
@@ -575,10 +617,63 @@ final class BridgeController: ObservableObject {
         }
     }
 
+    /// The phone whose adbd is on the network right now, for the app's own key.
+    /// It never stays that way: see [backToUSB] and [stopProcessesNow].
+    private var onNetwork: String?
+
+    /// Takes the phone's adbd off the network again.
+    private func backToUSB(_ serial: String, adb: String) async {
+        let done = await background { Shell.run(adb, ["-s", serial, "usb"], timeout: 15) }
+        if done.output.contains("USB mode") { onNetwork = nil } else { appendLog(done.output, source: "adb") }
+    }
+
+    /// Waits until the phone is back after its adbd restarted. If it was allowed
+    /// without "Always allow", Android now asks about this Mac again, and until
+    /// that's answered nothing we send arrives. False, and [fail], if it never is.
+    private func letBackIn(_ serial: String, adb: String) async -> Bool {
+        try? await Task.sleep(nanoseconds: 2_500_000_000)     // not the connection from before
+        for _ in 0..<110 {
+            let state = await background {
+                Self.usbDevices(in: Shell.run(adb, ["devices", "-l"], timeout: 10).output).first { $0.serial == serial }?.state
+            }
+            if state == "device" { allowedOnce = false; phoneAsksAboutMac = false; return true }
+            if state == "unauthorized", !allowedOnce {
+                appendLog("“Always allow” wasn't ticked for this Mac; the phone is asking again.")
+                allowedOnce = true
+                phoneAsksAboutMac = true
+                phase = .working("Waiting for you to tap Allow on the phone")
+            }
+            try? await Task.sleep(nanoseconds: 1_000_000_000)
+        }
+        phoneAsksAboutMac = false
+        fail(allowedOnce ? "The phone still asks about this Mac. Try again: tick “Always allow”, then tap Allow."
+                         : "The phone went away. Check the cable and try again.")
+        return false
+    }
+
     /// Set Up Over USB got all the way through (or a ticket was pasted).
     @Published var setupFinished = false
+    /// It did, but something doesn't work yet.
+    @Published var setupNote: String?
     /// Android is asking its second question: about the phone app's own key.
     @Published var askingForOwnKey = false
+
+    /// "Always allow" wasn't ticked, so Android is asking the same thing again.
+    @Published var allowedOnce = false
+
+    /// Android's question about this Mac is waiting for an answer, or it was
+    /// cancelled, which looks the same from here (see [askPhoneAgain]).
+    @Published var phoneAsksAboutMac = false
+
+    /// Brings Android's question back after a Cancel.
+    func askPhoneAgain() {
+        guard let adb = Shell.find("adb") else { return }
+        appendLog("Asking the phone again.")
+        Task { _ = await background { Shell.run(adb, ["reconnect", "offline"], timeout: 10) } }
+    }
+
+    /// The phone said, over the cable, that its Bluetooth is off.
+    @Published var phoneBluetoothOff = false
 
     /// Forget what went wrong last time.
     func clearFailure() { if isFailed { phase = .idle } }
@@ -1266,7 +1361,7 @@ final class BridgeController: ObservableObject {
                 appendLog("Couldn't open \(app.name): \(problem)")
                 guard problem != "Closed" else { return }        // you closed it, or the Mac locked
                 apps.problem = problem.contains("phone locked")
-                    ? "Couldn't open \(app.name): unlock your phone first. To skip that, turn on \"Open apps while locked\" in Bridge on the phone."
+                    ? "Couldn't open \(app.name): unlock your phone first. To skip that, turn on \"Open apps while locked\" in Bridge on the phone (Android 13+)."
                     : problem.contains("apps are open already") ? Self.tooManyApps(app.name)
                     : "Couldn't open \(app.name): \(problem)"
                 window.onClose = nil
@@ -1279,6 +1374,9 @@ final class BridgeController: ObservableObject {
         let link = rememberedLink()
         let session = Session(port: localPort, player: window.player, slowedTo: link.slowedTo, limit: link.limit, app: package)
         session.onLog = { [weak self] line in DispatchQueue.main.async { self?.appendLog(line, source: "app") } }
+        session.onPhoneDark = { [weak window] in
+            window?.showNote("Your phone's screen is off. If this stays black, wake the phone.", for: 10)
+        }
         session.onSize = { [weak window] w, h in window?.apply(videoWidth: w, videoHeight: h) }
         session.onClipboard = { [weak self] text in self?.phoneClipboardChanged(text) }
         session.onEnd = { [weak self, weak window, weak session] why in
@@ -1644,6 +1742,7 @@ final class BridgeController: ObservableObject {
             iconsRequested.removeAll()
             PhonePicture.shared.forget()
             phoneModel = ""
+            phoneSDK = 0
         }
         linkCredentials = credentials
         bluetoothLink.onStateChange = { [weak self] state in
@@ -1729,6 +1828,7 @@ final class BridgeController: ObservableObject {
                 if let model = fields["model"] { self.phoneModel = model.replacingOccurrences(of: "_", with: " ") }
                 if let mode = fields["mode"] { self.phoneMode = mode }
                 if let ver = fields["ver"] { self.phoneVersion = ver }
+                if let sdk = fields["sdk"].flatMap(Int.init), sdk != self.phoneSDK { self.phoneSDK = sdk }
                 if let upd = fields["upd"] {
                     self.phoneUpdate = upd
                     // Its app is about to restart: reconnect as soon as it goes quiet.
@@ -2274,6 +2374,14 @@ final class BridgeController: ObservableObject {
         userStopped = true
         mirror?.terminate()
         tunnel?.terminate()
+        // Quit in the middle of a setup. The phone may be away for a moment, its
+        // adbd restarting, so a few tries.
+        if let serial = onNetwork, let adb = Shell.find("adb") {
+            for _ in 0..<8 {
+                if Shell.run(adb, ["-s", serial, "usb"], timeout: 3).output.contains("USB mode") { break }
+                Thread.sleep(forTimeInterval: 0.7)
+            }
+        }
     }
 
     private func stopProcesses() {

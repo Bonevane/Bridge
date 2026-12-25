@@ -68,7 +68,12 @@ struct SettingsView: View {
             }
             Section {
                 Toggle("Turn the phone's screen off", isOn: $bridge.turnScreenOff)
-                Toggle(isOn: $bridge.mutePhone) { RowText("Mute the phone", "Alarms and calls still ring on it") }
+                Toggle(isOn: $bridge.mutePhone) { RowText(bridge.phoneHas13 ? "Mute the phone" : "Mute the phone (Android 13+)", "Alarms and calls still ring on it") }
+            } footer: {
+                if !bridge.phoneHas13 {
+                    Text("On Android 11 and 12, sound always plays on this Mac only.").font(.caption).foregroundStyle(.secondary)
+                        .frame(maxWidth: .infinity)
+                }
             }
         }
         .settingsPage()
@@ -96,7 +101,7 @@ struct SettingsView: View {
             }
             Section {
                 LabeledContent { Text(onOff(codes.sharing)) } label: { RowText("Auth codes", "From texts, email and Authenticator") }
-                LabeledContent { Text(onOff(bridge.phoneAppsWhileLocked)) } label: { RowText("Open apps while locked", "Without the PIN") }
+                LabeledContent { Text(onOff(bridge.phoneAppsWhileLocked)) } label: { RowText(bridge.phoneHas13 ? "Open apps while locked" : "Open apps while locked (Android 13+)", "Without the PIN") }
             } footer: {
                 Text("These two are switched on from the phone.").font(.caption).foregroundStyle(.secondary)
                     .frame(maxWidth: .infinity)
@@ -138,6 +143,7 @@ private extension View {
 struct GeneralTab: View {
     @ObservedObject var bridge: BridgeController
     @ObservedObject var updater = MacUpdater.shared
+    @ObservedObject var report = Report.shared
 
     var body: some View {
         Form {
@@ -153,6 +159,9 @@ struct GeneralTab: View {
             }
             Section {
                 LabeledContent("Activity log") { Button("Open") { NSWorkspace.shared.open(LogFile.url) } }
+                LabeledContent { Button("Report…") { report.open() } } label: {
+                    RowText("Report a problem")
+                }
             } footer: {
                 HStack(spacing: 4) {
                     Text("Made by").foregroundStyle(.secondary)
@@ -165,5 +174,6 @@ struct GeneralTab: View {
             }
         }
         .settingsPage()
+        .sheet(isPresented: $report.isOpen) { ReportView(report: report) }
     }
 }

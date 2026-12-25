@@ -26,8 +26,8 @@ data class Access(
     val intent: Intent?,
     /** True when a runtime permission prompt is the right way to ask. */
     val runtimePermissions: List<String> = emptyList(),
-    /** Where to go instead if [intent]'s screen doesn't exist on this phone. */
-    val fallback: Intent? = null,
+    /** Where to go instead, in order, if [intent]'s screen doesn't exist on this phone. */
+    val fallbacks: List<Intent> = emptyList(),
 ) {
     companion object {
 
@@ -37,7 +37,7 @@ data class Access(
             notificationAccess(ctx),
             bluetooth(ctx),
             battery(ctx),
-            xiaomiAutostart(ctx),
+            background(ctx),
         )
 
         private fun notifications(ctx: Context) = Access(
@@ -102,8 +102,7 @@ data class Access(
         }
 
         /** Xiaomi, Redmi and POCO all run MIUI/HyperOS and report Xiaomi here. */
-        fun isXiaomi(): Boolean =
-            listOf(Build.MANUFACTURER, Build.BRAND).any { it.equals("xiaomi", true) || it.equals("redmi", true) || it.equals("poco", true) }
+        fun isXiaomi(): Boolean = Brand.current == Brand.XIAOMI
 
         /**
          * MIUI's own switch, on top of Android's: with Autostart off it refuses
@@ -111,16 +110,19 @@ data class Access(
          * listener Android itself has to launch. Notification access then looks
          * granted and nothing arrives ("AutoStartManagerService: Reject service").
          */
-        private fun xiaomiAutostart(ctx: Context): Access? {
-            if (!isXiaomi()) return null
+        private fun background(ctx: Context): Access? {
+            val name = Brand.current.background ?: return null
+            val screens = Brand.current.backgroundScreens(ctx)
             return Access(
                 id = "autostart",
-                name = "Autostart",
-                why = "Lets Bridge run in the background",
-                without = "Xiaomi stops Bridge in the background",
-                granted = miuiAutostartAllowed(ctx),
-                intent = autostartIntent(),
-                fallback = appDetails(ctx),
+                name = name,
+                why = if (Brand.current == Brand.OPPO) "Under Battery usage, so Bridge can run in the background"
+                      else "Lets Bridge run in the background",
+                without = "The phone may stop Bridge in the background",
+                // Only MIUI can be asked. Elsewhere it counts as seen to once you've been there.
+                granted = isXiaomi() && miuiAutostartAllowed(ctx),
+                intent = screens.first(),
+                fallbacks = screens.drop(1),
             )
         }
 

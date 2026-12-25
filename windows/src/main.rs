@@ -41,6 +41,7 @@ mod place;
 #[cfg_attr(target_os = "linux", path = "linux/power.rs")]
 mod power;
 mod protocol;
+mod report;
 mod scrcpy;
 mod session;
 mod settings;
@@ -79,12 +80,31 @@ pub(crate) fn open_on_desktop(target: impl AsRef<std::ffi::OsStr>) {
     let _ = std::process::Command::new(opener).arg(target).spawn();
 }
 
+/// "Windows 11 (26100)", "Fedora Linux 43 (Wayland)".
+fn system_name() -> String {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        let said = std::process::Command::new("cmd").args(["/c", "ver"]).creation_flags(0x0800_0000).output();
+        let said = said.map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string()).unwrap_or_default();
+        if said.is_empty() { "Windows".into() } else { said.replace("Microsoft ", "") }
+    }
+    #[cfg(not(windows))]
+    {
+        let release = std::fs::read_to_string("/etc/os-release").unwrap_or_default();
+        let name = release.lines().find_map(|l| l.strip_prefix("PRETTY_NAME=")).unwrap_or("Linux").trim_matches('"').to_string();
+        let desktop = ["XDG_CURRENT_DESKTOP", "XDG_SESSION_TYPE"].iter().filter_map(|k| std::env::var(k).ok()).collect::<Vec<_>>().join(", ");
+        if desktop.is_empty() { name } else { format!("{name} ({desktop})") }
+    }
+}
+
 /// Everything the UI thread owns.
 struct App {
     window: PanelWindow,
     settings_window: SettingsWindow,
     setup_window: SetupWindow,
     about_window: AboutWindow,
+    report_window: ReportWindow,
     /// Its apps, files and codes; which one is showing is PhoneState.section.
     phone_window: PhoneWindow,
     /// Where the panel opens, and when it last closed by itself (panel.rs).
@@ -202,6 +222,8 @@ struct App {
     /// The phone's last status report (battery, network, mode, model…).
     phone_status: std::collections::HashMap<String, String>,
     usb_busy: bool,
+    /// The phone said, over the cable, that its Bluetooth is off.
+    phone_bluetooth_off: bool,
     /// The last failure (title, detail, from USB setup?). Stays on the hero
     /// card until the next action, so a heartbeat can't wipe it before it's read.
     error: Option<(String, String, bool)>,
@@ -222,7 +244,7 @@ struct App {
 }
 
 impl App {
-    fn new(window: PanelWindow, settings_window: SettingsWindow, setup_window: SetupWindow, about_window: AboutWindow, phone_window: PhoneWindow) -> Self {
+    fn new(window: PanelWindow, settings_window: SettingsWindow, setup_window: SetupWindow, about_window: AboutWindow, report_window: ReportWindow, phone_window: PhoneWindow) -> Self {
         let (events_tx, events) = mpsc::channel();
         App {
             codes: codes::Codes::new(phone_window.clone_strong()),
@@ -232,6 +254,7 @@ impl App {
             settings_window,
             setup_window,
             about_window,
+            report_window,
             phone_window,
             panel_anchor: None,
             panel_opened: None,
@@ -301,6 +324,7 @@ impl App {
             session_ping_at: Instant::now(),
             session_ping_misses: 0,
             usb_busy: false,
+            phone_bluetooth_off: false,
             error: None,
             icons_requested: BTreeSet::new(),
             update_state: updater::State::Idle,
@@ -344,12 +368,29 @@ impl App {
             None => "–",
         };
         st.set_codes_shared(on_off("codes").into());
+        st.set_phone_has_13(self.phone_status.get("sdk").and_then(|v| v.parse::<u32>().ok()).is_some_and(|sdk| sdk >= 33));
         st.set_apps_while_locked(on_off("applock").into());
         for st in [&st, &self.setup_window.global::<SettingsState>()] {
             st.set_usb_busy(self.usb_busy);
             st.set_usb_failed(matches!(&self.error, Some((_, _, true))));
         }
+        let (fine, how) = self.link_in_words();
+        let setup = self.setup_window.global::<SettingsState>();
+        setup.set_link_fine(fine);
+        setup.set_link_note(how.into());
         self.refresh_maintenance();
+    }
+
+    /// The setup window's last step: whether the link is there (or not wanted),
+    /// and otherwise what it's waiting for.
+    fn link_in_words(&self) -> (bool, &'static str) {
+        if self.linked { (true, "Linked") }
+        else if !self.settings.use_bluetooth { (true, "Switched off in Settings") }
+        else if self.no_adapter { (false, "This PC has no Bluetooth. Turn on Anywhere on the phone instead") }
+        else if self.pc_bluetooth == Some(false) { (false, "Turn on Bluetooth on this PC") }
+        else if !self.creds.is_paired() { (false, "For notifications and the clipboard") }
+        else if self.phone_bluetooth_off { (false, "Turn on Bluetooth on the phone") }
+        else { (false, "Looking for the phone. Is its Bluetooth on?") }
     }
 
     /// What Set Up Over USB is doing, in the setup window.
@@ -458,7 +499,10 @@ impl App {
             Some(creds) => {
                 if self.adopt(creds, "with a ticket") {
                     self.set_pair_note("Paired");
-                    self.setup_window.global::<SettingsState>().set_usb_done(true);
+                    let st = self.setup_window.global::<SettingsState>();
+                    st.set_usb_note("Mirroring needs the cable once, if you haven't set this phone up before.".into());
+                    st.set_by_ticket(true);
+                    st.set_usb_done(true);
                 }
             }
             None => {
@@ -470,13 +514,48 @@ impl App {
 
     /// The setup window, from the start.
     fn open_setup(&mut self) {
-        let st = self.setup_window.global::<SettingsState>();
+        self.reset_setup();
+        show(&self.setup_window);
+    }
+
+    /// "Report a problem". What you were writing is still there.
+    fn open_report(&self) {
+        let w = &self.report_window;
+        if w.get_sent() {
+            w.set_message("".into());
+        }
+        w.set_sent(false);
+        w.set_problem("".into());
+        w.set_facts(report::facts(&system_name(), &self.phone_status).into());
+        show(w);
+    }
+
+    fn send_report(&self) {
+        let w = &self.report_window;
+        w.set_sending(true);
+        w.set_problem("".into());
+        let (message, contact, facts, with_log) = (w.get_message(), w.get_contact(), w.get_facts(), w.get_with_log());
+        let events = self.events_tx.clone();
+        std::thread::spawn(move || {
+            let _ = events.send(Event::ReportSent(report::send(message.trim(), contact.trim(), &facts, with_log)));
+        });
+    }
+
+    /// The setup window from the start, unless it's in the middle of something.
+    fn reset_setup(&mut self) {
         if !self.usb_busy {
+            if matches!(self.error, Some((_, _, true))) {
+                self.error = None;
+            }
+            let st = self.setup_window.global::<SettingsState>();
+            st.set_usb_failed(false);
             st.set_usb_done(false);
+            st.set_usb_step(0);
+            st.set_phone_ready(false);
+            st.set_usb_note("".into());
             st.set_usb_status("".into());
             st.set_pair_note("".into());
         }
-        show(&self.setup_window);
     }
 
     fn unpair(&mut self) {
@@ -518,8 +597,8 @@ impl App {
         self.creds = creds;
         self.error = None;
         self.log("", &format!("paired {how}{}", if same { " (same ticket as before)" } else { "" }));
-        if same && self.ble.is_some() {
-            return true; // nothing to relink; a link in progress stays
+        if same && self.linked {
+            return true; // nothing to relink. Not linked: start afresh, that's why you're here
         }
         if let Some(b) = self.ble.as_mut() {
             b.stop();
@@ -1439,10 +1518,14 @@ impl App {
                 match result {
                     Ok(msg) => {
                         self.log("files", &msg);
+                        let saved = msg.starts_with("Saved ");
+                        if saved {
+                            notify::show_saved(&msg, &self.download_dir(), self.events_tx.clone());
+                        }
                         self.phone_window.global::<FilesState>().set_status(msg.clone().into());
                         // The files window or the phone window's bar shows it
                         // already; a toast only when neither is open.
-                        if !self.page_open(1) && self.main_view().is_none() {
+                        if !saved && !self.page_open(1) && self.main_view().is_none() {
                             notify::show("Bridge", "File transfer", &msg);
                         }
                         // It may have gone into the folder that's on screen: show it.
@@ -1461,17 +1544,35 @@ impl App {
                 }
                 return;
             }
-            Event::UsbProgress(text) => {
+            Event::UsbProgress(step, text) => {
                 self.set_usb_status(&text);
+                self.setup_window.global::<SettingsState>().set_usb_step(step);
+            }
+            Event::ReportSent(outcome) => {
+                let refused = outcome == report::Outcome::Refused;
+                self.report_window.set_sending(false);
+                self.report_window.set_sent(!refused);
+                self.report_window.set_kept(outcome == report::Outcome::Kept);
+                self.report_window.set_problem(if refused { "Couldn't send it. Try a shorter text." } else { "" }.into());
+            }
+            Event::PhoneBluetooth(on) => self.phone_bluetooth_off = !on,
+            Event::ShowFolder(folder) => {
+                open_on_desktop(folder);
+                return;
             }
             Event::UsbDone(result) => {
                 self.usb_busy = false;
                 match result {
-                    Ok(creds) => {
+                    Ok((creds, warning)) => {
                         self.adopt(creds, "over USB");
                         self.set_usb_status("");
-                        self.setup_window.global::<SettingsState>().set_usb_done(true);
-                        notify::show("Bridge", "Your phone is set up", "Unplug it whenever you like.");
+                        let st = self.setup_window.global::<SettingsState>();
+                        st.set_usb_note(warning.as_str().into());
+                        st.set_by_ticket(false);
+                        st.set_usb_done(true);
+                        if warning.is_empty() {
+                            notify::show("Bridge", "Your phone is set up", "Unplug it whenever you like.");
+                        }
                     }
                     Err(e) => {
                         self.log("usb", &e);
@@ -1643,7 +1744,10 @@ fn main() {
         // Matches StartupWMClass, so the window gets the app menu entry's icon.
         let _ = slint::set_xdg_app_id("bridge");
         desktop::install_launcher(updater::install_path());
+        desktop::move_launch_at_login(updater::install_path());
     }
+    #[cfg(windows)]
+    settings::move_launch_at_login();
     crate::log!("", "Bridge {VERSION} starting");
 
     panel::choose_backend();
@@ -1651,11 +1755,13 @@ fn main() {
     let settings_window = SettingsWindow::new().expect("settings window");
     let setup_window = SetupWindow::new().expect("setup window");
     let about_window = AboutWindow::new().expect("about window");
+    let report_window = ReportWindow::new().expect("report window");
     let phone_window = PhoneWindow::new().expect("phone window");
-    let app = Rc::new(RefCell::new(App::new(window.clone_strong(), settings_window.clone_strong(), setup_window.clone_strong(), about_window.clone_strong(), phone_window.clone_strong())));
+    let app = Rc::new(RefCell::new(App::new(window.clone_strong(), settings_window.clone_strong(), setup_window.clone_strong(), about_window.clone_strong(), report_window.clone_strong(), phone_window.clone_strong())));
 
     panel::wire(&app);
     let _tray = tray::Tray::new();
+    report::start_retrying();
 
     // The panel's callbacks.
     {
@@ -1781,6 +1887,13 @@ fn main() {
         }
     }
 
+    {
+        let a = app.clone();
+        report_window.on_send(move || a.borrow().send_report());
+        let a = app.clone();
+        report_window.on_finished(move || { let _ = a.borrow().report_window.hide(); });
+    }
+
     // Settings window callbacks.
     {
         let st = settings_window.global::<SettingsState>();
@@ -1795,11 +1908,20 @@ fn main() {
         for st in [&st, &setup_window.global::<SettingsState>()] {
             let a = app.clone();
             st.on_paste_ticket(move || a.borrow_mut().pair_from_clipboard());
+            st.on_ask_again(usb::ask_again);
+            let a = app.clone();
+            st.on_setup_back(move || {
+                let mut app = a.borrow_mut();
+                app.reset_setup();
+                app.refresh();
+            });
             let a = app.clone();
             st.on_set_up_over_usb(move || a.borrow_mut().set_up_over_usb());
         }
         let a = app.clone();
         st.on_open_setup(move || a.borrow_mut().open_setup());
+        let a = app.clone();
+        st.on_report_problem(move || a.borrow().open_report());
         st.on_open_log(|| open_on_desktop(store::data_dir().join("Bridge.log")));
         let a = app.clone();
         st.on_unpair(move || a.borrow_mut().unpair());

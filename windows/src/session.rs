@@ -78,6 +78,8 @@ pub enum SessionEvent {
     /// The phone's clipboard changed.
     Clipboard(String),
     Log(String),
+    /// An app, with the phone's own screen off: before Android 14 it may stay black.
+    PhoneDark,
     /// The video stream ended; the session is over.
     Ended(String),
 }
@@ -100,6 +102,10 @@ struct Shared {
     /// when the last one was. Every try restarts the stream, so a link that
     /// can't keep up isn't tried every 30 s: a failed try doubles the wait.
     step_up: Mutex<(u64, Option<Instant>)>,
+    /// The phone can change the bit rate of a running video (0.4.1 and later).
+    live_rate: AtomicBool,
+    /// This stream was opened in the small size of the lowest level.
+    opened_small: AtomicBool,
     video_size: Mutex<(u16, u16)>,
     /// One "couldn't send input" line per session, not one per mouse move.
     send_failed_logged: AtomicBool,
@@ -132,6 +138,8 @@ impl Session {
             media: Mutex::new(Vec::new()),
             level: Mutex::new(starting_level(target)),
             step_up: Mutex::new((30, None)),
+            live_rate: AtomicBool::new(false),
+            opened_small: AtomicBool::new(false),
             video_size: Mutex::new((0, 0)),
             send_failed_logged: AtomicBool::new(false),
         });
@@ -202,7 +210,8 @@ fn use_h265() -> bool {
 fn current_options(s: &Shared) -> String {
     let level = *s.level.lock().unwrap();
     let bitrate = bitrate_at(s.target_bitrate, level);
-    let mut opts = format!("{} video_bit_rate={bitrate}", s.base_options);
+    let mut opts = format!("{} video_bit_rate={bitrate} bridge_rate=1", s.base_options);
+    s.opened_small.store(level >= 3, Ordering::SeqCst);
     if level >= 3 {
         opts.push_str(" max_size=720"); // keep text readable at very low rates
     }
@@ -223,7 +232,12 @@ fn open(shared: &Arc<Shared>) -> Result<()> {
     let mut words = reply.strip_prefix("OK scid=").ok_or_else(|| anyhow!("phone: {reply}"))?.split(' ');
     let scid = words.next().unwrap_or_default().to_string();
     // "kept": the app is still open there as you left it, so don't start it again.
-    let kept = words.any(|w| w == "kept");
+    let words: Vec<&str> = words.collect();
+    let kept = words.contains(&"kept");
+    shared.live_rate.store(words.contains(&"rate"), Ordering::SeqCst);
+    if words.contains(&"dark") {
+        let _ = shared.events.send(SessionEvent::PhoneDark);
+    }
 
     // An app in its own window comes without sound: the phone's sound is one stream.
     let a = if shared.app.is_none() {
@@ -288,13 +302,32 @@ fn be64(b: &[u8], o: usize) -> u64 {
     (be32(b, o) as u64) << 32 | be32(b, o + 4) as u64
 }
 
-/// Restarts the stream one bitrate level up or down. Called from the video thread.
-fn change_level(shared: &Arc<Shared>, new_level: i32, reason: &str) {
+/// Tells the phone the new bit rate, without starting the video again. False if
+/// it can't: an older phone app, or the picture has to grow back to full size.
+fn change_rate_live(shared: &Shared, new_level: i32) -> bool {
+    if !shared.live_rate.load(Ordering::SeqCst) || (shared.opened_small.load(Ordering::SeqCst) && new_level < 3) {
+        return false;
+    }
+    let message = scrcpy::video_bit_rate(bitrate_at(shared.target_bitrate, new_level) as i32);
+    shared.control.lock().unwrap().as_mut().is_some_and(|c| c.write_all(&message).is_ok())
+}
+
+/// One bit rate level up or down. Called from the video thread. False: the
+/// stream starts again for it, so this one is over.
+fn change_level(shared: &Arc<Shared>, new_level: i32, reason: &str) -> bool {
     if shared.stopped.load(Ordering::SeqCst) || !(0..=3).contains(&new_level) {
-        return;
+        return false;
+    }
+    let same = *shared.level.lock().unwrap() == new_level; // then it's about starting again
+    if !same && change_rate_live(shared, new_level) {
+        *shared.level.lock().unwrap() = new_level;
+        let bits = bitrate_at(shared.target_bitrate, new_level);
+        *SLOWED_TO.lock().unwrap() = (if new_level == 0 { 0 } else { bits }, chrono::Utc::now().timestamp_millis());
+        let _ = shared.events.send(SessionEvent::Log(format!("{reason}: bitrate → {} kbps, live", bits / 1000)));
+        return true;
     }
     if shared.restarting.swap(true, Ordering::SeqCst) {
-        return;
+        return false;
     }
     *shared.level.lock().unwrap() = new_level;
     let bits = bitrate_at(shared.target_bitrate, new_level);
@@ -310,6 +343,36 @@ fn change_level(shared: &Arc<Shared>, new_level: i32, reason: &str) {
         }
         s.restarting.store(false, Ordering::SeqCst);
     });
+    false
+}
+
+/// How much of the last few seconds went into decoding. When that's nearly all
+/// of it, the picture falls behind because this computer is busy, not because
+/// the link is slow, and a lower bit rate wouldn't help.
+struct Busy {
+    since: Instant,
+    decoding: Duration,
+    share: f64,
+}
+
+impl Busy {
+    fn new() -> Self {
+        Busy { since: Instant::now(), decoding: Duration::ZERO, share: 0.0 }
+    }
+
+    fn add(&mut self, took: Duration, now: Instant) {
+        self.decoding += took;
+        let span = now.duration_since(self.since);
+        if span > Duration::from_secs(1) {
+            self.share = self.decoding.as_secs_f64() / span.as_secs_f64();
+            self.since = now;
+            self.decoding = Duration::ZERO;
+        }
+    }
+
+    fn is_too_much(&self) -> bool {
+        self.share > 0.8
+    }
 }
 
 fn read_video(shared: Arc<Shared>, mut s: Stream) {
@@ -329,7 +392,9 @@ fn read_video(shared: Arc<Shared>, mut s: Stream) {
         let mut first: Option<(i64, Instant)> = None;
         let mut min_lag = f64::INFINITY;
         let mut slow_since: Option<Instant> = None;
-        let level_start = Instant::now();
+        let mut level_start = Instant::now();
+        let mut busy = Busy::new();
+        let mut told_busy = false;
 
         while !shared.stopped.load(Ordering::SeqCst) {
             let mut header = [0u8; 12];
@@ -349,7 +414,10 @@ fn read_video(shared: Arc<Shared>, mut s: Stream) {
             let pts = (pts_and_flags & ((1 << 61) - 1)) as i64;
             let mut data = vec![0u8; size];
             s.read_exact(&mut data)?;
-            match decoder.handle(&data, is_config, is_key, pts) {
+            let decode_start = Instant::now();
+            let decoded = decoder.handle(&data, is_config, is_key, pts);
+            busy.add(decode_start.elapsed(), Instant::now());
+            match decoded {
                 Ok(frames) => {
                     pictures += frames.len() as u64;
                     for f in frames {
@@ -395,7 +463,19 @@ fn read_video(shared: Arc<Shared>, mut s: Stream) {
                 continue;
             }
             let level = *shared.level.lock().unwrap();
-            if backlog > 0.35 {
+            if busy.is_too_much() {
+                if backlog > 0.35 && !told_busy {
+                    told_busy = true;
+                    let _ = shared.events.send(SessionEvent::Log("this computer can't show the video fast enough; a smaller resolution in Settings would help".into()));
+                }
+                slow_since = None;
+                continue;
+            }
+            // After a step down, what was queued before it still has to come in.
+            let settling = now.duration_since(level_start) < Duration::from_secs(4) && level > 0;
+            if backlog > 0.35 && settling {
+                slow_since = None;
+            } else if backlog > 0.35 {
                 let since = *slow_since.get_or_insert(now);
                 if now.duration_since(since).as_secs_f64() > 1.5 && level < 3 {
                     {
@@ -404,16 +484,20 @@ fn read_video(shared: Arc<Shared>, mut s: Stream) {
                             step.0 = next_step_up_wait(step.0, now.duration_since(at));
                         }
                     }
-                    change_level(&shared, level + 1, &format!("Link is slow ({} ms behind)", (backlog * 1000.0) as i64));
-                    return Ok(());
+                    if !change_level(&shared, level + 1, &format!("Link is slow ({} ms behind)", (backlog * 1000.0) as i64)) {
+                        return Ok(());
+                    }
+                    (slow_since, level_start) = (None, now);
                 }
             } else {
                 slow_since = None;
                 let wait = shared.step_up.lock().unwrap().0;
                 if level > 0 && now.duration_since(level_start).as_secs() > wait && backlog < 0.1 {
                     shared.step_up.lock().unwrap().1 = Some(now);
-                    change_level(&shared, level - 1, "Link looks fine again");
-                    return Ok(());
+                    if !change_level(&shared, level - 1, "Link looks fine again") {
+                        return Ok(());
+                    }
+                    level_start = now;
                 }
             }
         }
@@ -511,6 +595,20 @@ mod tests {
     fn slower_levels_never_ask_for_more_than_the_setting() {
         assert_eq!((0..=3).map(|l| bitrate_at(2_000_000, l)).collect::<Vec<_>>(), [2_000_000, 1_000_000, 500_000, 300_000]);
         assert_eq!(bitrate_at(200_000, 3), 200_000);
+    }
+
+    #[test]
+    fn a_busy_computer_isnt_a_slow_link() {
+        let mut busy = Busy::new();
+        let start = busy.since;
+        for i in 1..=60 {
+            busy.add(Duration::from_millis(3), start + Duration::from_millis(20 * i));
+        }
+        assert!(!busy.is_too_much());
+        for i in 61..=130 {
+            busy.add(Duration::from_millis(19), start + Duration::from_millis(20 * i));
+        }
+        assert!(busy.is_too_much());
     }
 
     #[test]

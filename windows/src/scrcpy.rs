@@ -76,6 +76,13 @@ pub fn key(down: bool, keycode: i32, meta: i32) -> Vec<u8> {
     m
 }
 
+/// Bridge's own (scrcpy-server.patch): a new bit rate for the running video.
+pub fn video_bit_rate(bits: i32) -> Vec<u8> {
+    let mut m = vec![100u8];
+    m.extend(bits.to_be_bytes());
+    m
+}
+
 pub fn text(s: &str) -> Vec<u8> {
     let mut m = vec![INJECT_TEXT];
     m.extend((s.len() as i32).to_be_bytes());

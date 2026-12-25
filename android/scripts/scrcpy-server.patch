@@ -47,3 +47,336 @@ index 687d347..04746b5 100644
                  // Capturing USAGE_VOICE_COMMUNICATION requires the CAPTURE_VOICE_COMMUNICATION_OUTPUT permission, which is granted to the shell only
                  // since Android 14
                  usages.add(AudioAttributes.USAGE_VOICE_COMMUNICATION);
+diff --git a/server/src/main/java/com/genymobile/scrcpy/control/ControlMessage.java b/server/src/main/java/com/genymobile/scrcpy/control/ControlMessage.java
+index 777873b..ca714f2 100644
+--- a/server/src/main/java/com/genymobile/scrcpy/control/ControlMessage.java
++++ b/server/src/main/java/com/genymobile/scrcpy/control/ControlMessage.java
+@@ -30,6 +30,7 @@ public final class ControlMessage {
+     public static final int TYPE_CAMERA_ZOOM_OUT = 20;
+     public static final int TYPE_RESIZE_DISPLAY = 21;
+     public static final int TYPE_SCAN_FILE = 22;
++    public static final int TYPE_SET_VIDEO_BIT_RATE = 100; // Bridge
+ 
+     public static final long SEQUENCE_INVALID = 0;
+ 
+@@ -134,6 +135,14 @@ public final class ControlMessage {
+         return msg;
+     }
+ 
++    /** Bridge: a new video bit rate (in the id field), without starting the video again. */
++    public static ControlMessage createSetVideoBitRate(int bitRate) {
++        ControlMessage msg = new ControlMessage();
++        msg.type = TYPE_SET_VIDEO_BIT_RATE;
++        msg.id = bitRate;
++        return msg;
++    }
++
+     public static ControlMessage createEmpty(int type) {
+         ControlMessage msg = new ControlMessage();
+         msg.type = type;
+diff --git a/server/src/main/java/com/genymobile/scrcpy/control/ControlMessageReader.java b/server/src/main/java/com/genymobile/scrcpy/control/ControlMessageReader.java
+index b2591d6..f301784 100644
+--- a/server/src/main/java/com/genymobile/scrcpy/control/ControlMessageReader.java
++++ b/server/src/main/java/com/genymobile/scrcpy/control/ControlMessageReader.java
+@@ -64,6 +64,8 @@ public class ControlMessageReader {
+                 return parseResizeDisplay();
+             case ControlMessage.TYPE_SCAN_FILE:
+                 return parseScanFile();
++            case ControlMessage.TYPE_SET_VIDEO_BIT_RATE: // Bridge
++                return ControlMessage.createSetVideoBitRate(dis.readInt());
+             default:
+                 throw new ControlProtocolException("Unknown event type: " + type);
+         }
+diff --git a/server/src/main/java/com/genymobile/scrcpy/control/Controller.java b/server/src/main/java/com/genymobile/scrcpy/control/Controller.java
+index 55d6e11..85cc175 100644
+--- a/server/src/main/java/com/genymobile/scrcpy/control/Controller.java
++++ b/server/src/main/java/com/genymobile/scrcpy/control/Controller.java
+@@ -337,6 +337,11 @@ public class Controller implements AsyncProcessor, VirtualDisplayListener {
+             case ControlMessage.TYPE_RESET_VIDEO:
+                 resetVideo();
+                 return true;
++            case ControlMessage.TYPE_SET_VIDEO_BIT_RATE: // Bridge
++                if (surfaceCapture != null && msg.getId() > 0) {
++                    surfaceCapture.getCaptureControl().setBitRate(msg.getId());
++                }
++                return true;
+             default:
+                 // fall through
+         }
+diff --git a/server/src/main/java/com/genymobile/scrcpy/video/AppScreenDoor.java b/server/src/main/java/com/genymobile/scrcpy/video/AppScreenDoor.java
+new file mode 100644
+index 0000000..7108462
+--- /dev/null
++++ b/server/src/main/java/com/genymobile/scrcpy/video/AppScreenDoor.java
+@@ -0,0 +1,123 @@
++package com.genymobile.scrcpy.video;
++
++import com.genymobile.scrcpy.AndroidVersions;
++import com.genymobile.scrcpy.FakeContext;
++import com.genymobile.scrcpy.util.Ln;
++import com.genymobile.scrcpy.wrappers.ServiceManager;
++
++import android.annotation.SuppressLint;
++import android.os.Binder;
++import android.os.Build;
++import android.os.Bundle;
++import android.os.IBinder;
++import android.os.Parcel;
++import android.os.RemoteException;
++import android.view.Surface;
++
++import java.lang.reflect.Method;
++
++/**
++ * Bridge: lets the screen of an app (AppScreen in the phone app) draw straight into our video.
++ * <p>
++ * An ordinary mirror of that screen sleeps with the phone's own: with the phone's screen completely off (no always-on display, or
++ * power saving) it gives no pictures at all, though the app's screen is awake. Without a mirror, that doesn't matter.
++ * <p>
++ * The screen belongs to another process, which left a way to reach it with the phone app; only the shell user may ask for it.
++ */
++final class AppScreenDoor {
++    private static final String AUTHORITY = "com.bonevane.bridge.ticket";
++    private static final int SHOW = IBinder.FIRST_CALL_TRANSACTION;
++    private static final int DONE = IBinder.FIRST_CALL_TRANSACTION + 1;
++    /** From the screen to us. */
++    private static final int TAKEN = IBinder.FIRST_CALL_TRANSACTION;
++
++    private final IBinder door;
++    /** Who we are: when this process ends, the screen notices and stops drawing here. */
++    private final IBinder self;
++
++    private AppScreenDoor(IBinder door, Runnable taken) {
++        this.door = door;
++        this.self = new Binder() {
++            @Override
++            protected boolean onTransact(int code, Parcel data, Parcel reply, int flags) throws RemoteException {
++                if (code != TAKEN) {
++                    return super.onTransact(code, data, reply, flags);
++                }
++                taken.run();
++                return true;
++            }
++        };
++    }
++
++    /** Null unless the helper says that this screen can do it, and it answers. {@code taken}: a newer video has the picture now. */
++    static AppScreenDoor open(int displayId, Runnable taken) {
++        if (displayId == 0 || !String.valueOf(displayId).equals(System.getenv("BRIDGE_DIRECT"))) {
++            return null;
++        }
++        try {
++            IBinder door = find(displayId);
++            if (door != null && door.pingBinder()) {
++                return new AppScreenDoor(door, taken);
++            }
++            Ln.w("The app's screen can't be reached; mirroring it instead");
++        } catch (Throwable e) {
++            Ln.w("The app's screen can't be reached; mirroring it instead: " + (e.getCause() != null ? e.getCause() : e));
++        }
++        return null;
++    }
++
++    @SuppressLint({"PrivateApi", "SoonBlockedPrivateApi", "BlockedPrivateApi"})
++    private static IBinder find(int displayId) throws ReflectiveOperationException {
++        IBinder token = new Binder();
++        Object provider = ServiceManager.getActivityManager().getContentProviderExternal(AUTHORITY, token);
++        if (provider == null) {
++            return null;
++        }
++        String id = String.valueOf(displayId);
++        Bundle answer;
++        if (Build.VERSION.SDK_INT >= AndroidVersions.API_31_ANDROID_12) {
++            Method call = provider.getClass().getMethod("call", android.content.AttributionSource.class, String.class, String.class, String.class,
++                    Bundle.class);
++            answer = (Bundle) call.invoke(provider, FakeContext.get().getAttributionSource(), AUTHORITY, "screen-get", id, null);
++        } else {
++            Method call = provider.getClass().getMethod("call", String.class, String.class, String.class, String.class, String.class, Bundle.class);
++            answer = (Bundle) call.invoke(provider, FakeContext.PACKAGE_NAME, null, AUTHORITY, "screen-get", id, null);
++        }
++        return answer == null ? null : answer.getBinder("door");
++    }
++
++    /** From now on the screen draws into [surface], which must have the screen's size. */
++    boolean show(Surface surface) {
++        Parcel data = Parcel.obtain();
++        Parcel reply = Parcel.obtain();
++        try {
++            data.writeStrongBinder(self);
++            surface.writeToParcel(data, 0);
++            if (!door.transact(SHOW, data, reply, 0)) {
++                return false;
++            }
++            reply.readException();
++            return true;
++        } catch (Exception e) {
++            Ln.w("The app's screen didn't take our video: " + e);
++            return false;
++        } finally {
++            data.recycle();
++            reply.recycle();
++        }
++    }
++
++    void done() {
++        Parcel data = Parcel.obtain();
++        Parcel reply = Parcel.obtain();
++        try {
++            data.writeStrongBinder(self);
++            door.transact(DONE, data, reply, 0);
++        } catch (Exception e) {
++            // It's gone already
++        } finally {
++            data.recycle();
++            reply.recycle();
++        }
++    }
++}
+diff --git a/server/src/main/java/com/genymobile/scrcpy/video/CaptureControl.java b/server/src/main/java/com/genymobile/scrcpy/video/CaptureControl.java
+index 7933ea7..54006c7 100644
+--- a/server/src/main/java/com/genymobile/scrcpy/video/CaptureControl.java
++++ b/server/src/main/java/com/genymobile/scrcpy/video/CaptureControl.java
+@@ -1,6 +1,9 @@
+ package com.genymobile.scrcpy.video;
+ 
++import com.genymobile.scrcpy.util.Ln;
++
+ import android.media.MediaCodec;
++import android.os.Bundle;
+ 
+ public class CaptureControl {
+ 
+@@ -14,6 +17,9 @@ public class CaptureControl {
+     // Current instance of MediaCodec to "interrupt" on reset
+     private MediaCodec runningMediaCodec;
+ 
++    // Bridge: the bit rate asked for since the start, 0 if none
++    private int bitRate;
++
+     public synchronized boolean isResetRequested() {
+         return reset != 0;
+     }
+@@ -38,5 +44,26 @@ public class CaptureControl {
+ 
+     public synchronized void setRunningMediaCodec(MediaCodec runningMediaCodec) {
+         this.runningMediaCodec = runningMediaCodec;
++        applyBitRate(); // it may have been asked for while no encoder was running
++    }
++
++    /** Bridge: changes the bit rate of the running video. */
++    public synchronized void setBitRate(int bitRate) {
++        this.bitRate = bitRate;
++        applyBitRate();
++    }
++
++    private void applyBitRate() {
++        if (runningMediaCodec == null || bitRate == 0) {
++            return;
++        }
++        Bundle params = new Bundle();
++        params.putInt(MediaCodec.PARAMETER_KEY_VIDEO_BITRATE, bitRate);
++        try {
++            runningMediaCodec.setParameters(params);
++            Ln.i("Video bit rate: " + bitRate);
++        } catch (IllegalStateException e) {
++            Ln.w("Could not change the video bit rate");
++        }
+     }
+ }
+diff --git a/server/src/main/java/com/genymobile/scrcpy/video/ScreenCapture.java b/server/src/main/java/com/genymobile/scrcpy/video/ScreenCapture.java
+index a655e2a..a2eff61 100644
+--- a/server/src/main/java/com/genymobile/scrcpy/video/ScreenCapture.java
++++ b/server/src/main/java/com/genymobile/scrcpy/video/ScreenCapture.java
+@@ -51,6 +51,11 @@ public class ScreenCapture extends SurfaceCapture {
+     private AffineMatrix transform;
+     private OpenGLRunner glRunner;
+ 
++    // Bridge: set if this is an app's screen that draws straight into the video
++    private volatile AppScreenDoor door;
++    private AffineMatrix directTransform;
++    private Size physicalSize;
++
+     public ScreenCapture(VirtualDisplayListener vdListener, Options options) {
+         this.vdListener = vdListener;
+         this.displayId = options.getDisplayId();
+@@ -67,6 +72,11 @@ public class ScreenCapture extends SurfaceCapture {
+     @Override
+     public void init(VideoConstraints videoConstraints) {
+         this.videoConstraints = videoConstraints;
++        door = AppScreenDoor.open(displayId, () -> {
++            // Someone newer is watching (often the same computer, back after losing its connection): mirror it from now on.
++            door = null;
++            getCaptureControl().reset(CaptureControl.RESET_REASON_DISPLAY_PROPERTIES_CHANGED);
++        });
+         displayMonitor.start(displayId, (props) -> getCaptureControl().reset(CaptureControl.RESET_REASON_DISPLAY_PROPERTIES_CHANGED));
+     }
+ 
+@@ -103,12 +113,56 @@ public class ScreenCapture extends SurfaceCapture {
+         filter.addOrientation(displayRotation, locked, captureOrientation);
+         filter.addAngle(angle);
+ 
++        if (door != null) {
++            prepareDirect(filter, displaySize, displayRotation);
++            return;
++        }
++
+         transform = filter.getInverseTransform();
+         videoSize = filter.getOutputSize().constrain(videoConstraints);
+     }
+ 
++    /** The same as NewDisplayCapture does for a screen of its own: what it draws doesn't come rotated or scaled. */
++    private void prepareDirect(VideoFilter filter, Size displaySize, int displayRotation) {
++        Size outputSize = filter.getOutputSize();
++        Size constrainedSize = outputSize.constrain(videoConstraints);
++        if (!constrainedSize.equals(outputSize)) {
++            filter.addResize(constrainedSize);
++        }
++        transform = filter.getInverseTransform();
++        videoSize = filter.getOutputSize();
++        physicalSize = (displayRotation % 2) == 0 ? displaySize : displaySize.rotate();
++        VideoFilter displayFilter = new VideoFilter(physicalSize);
++        displayFilter.addRotation(displayRotation);
++        directTransform = AffineMatrix.multiplyAll(displayFilter.getInverseTransform(), transform);
++    }
++
++    /** False if the screen didn't answer. */
++    private boolean startDirect(AppScreenDoor door, Surface surface) throws IOException {
++        if (directTransform != null) {
++            assert glRunner == null;
++            glRunner = new OpenGLRunner(new AffineOpenGLFilter(directTransform));
++            surface = glRunner.start(physicalSize, videoSize, surface);
++        }
++        if (!door.show(surface)) {
++            return false;
++        }
++        if (vdListener != null) {
++            vdListener.onNewVirtualDisplay(displayId, PositionMapper.create(videoSize, transform, displayInfo.getSize()));
++        }
++        return true;
++    }
++
+     @Override
+     public void start(Surface surface) throws IOException {
++        AppScreenDoor door = this.door;
++        if (door != null) {
++            if (!startDirect(door, surface)) {
++                throw new IOException("The app's screen is gone");
++            }
++            return;
++        }
++
+         if (display != null) {
+             SurfaceControl.destroyDisplay(display);
+             display = null;
+@@ -189,6 +243,11 @@ public class ScreenCapture extends SurfaceCapture {
+     public void release() {
+         displayMonitor.stopAndRelease();
+ 
++        AppScreenDoor door = this.door;
++        if (door != null) {
++            door.done();
++        }
++
+         if (display != null) {
+             SurfaceControl.destroyDisplay(display);
+             display = null;

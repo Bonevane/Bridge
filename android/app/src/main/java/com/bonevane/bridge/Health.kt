@@ -35,6 +35,7 @@ object Health {
         LISTENER("Fix"),
         NOTIFICATION_ACCESS("Allow"),
         AUTOSTART("Turn on"),
+        WIRELESS_DEBUGGING("Open"),
         BATTERY("Allow"),
     }
 
@@ -89,6 +90,13 @@ object Health {
             )
         }
 
+        if (setUp && Prefs.needsWirelessDebugging(ctx) && Prefs.pausedUntil(ctx) < now) out += Issue(
+            "adbblocked", Level.ERROR, "Turn on Wireless debugging",
+            "Android doesn't let Bridge do it on this phone. Turn it on in Developer options, on Wi-Fi. " +
+                "Bridge gets ready and turns it off again.",
+            Fix.WIRELESS_DEBUGGING,
+        )
+
         val access = NotificationRelay.hasAccess(ctx)
         val running = NotificationService.current != null
         if (access && !running) {
@@ -97,7 +105,7 @@ object Health {
         if (access && !running && now - listenerMissingSince > 60_000) out += Issue(
             "nolistener", Level.ERROR, "Notifications aren't reaching your computer",
             "Notification access is on, but Android isn't running Bridge's listener." +
-                if (Access.isXiaomi()) " On Xiaomi phones this is Autostart being off." else "",
+                (Brand.current.background?.let { " On this phone that's usually $it being off." } ?: ""),
             Fix.LISTENER,
         )
         if (!access && Prefs.ticket(ctx) != null) out += Issue(
@@ -179,6 +187,7 @@ object Health {
             else Intent(android.provider.Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS)
         }
         Fix.AUTOSTART -> Access.autostartIntent()
+        Fix.WIRELESS_DEBUGGING -> Intent(android.provider.Settings.ACTION_APPLICATION_DEVELOPMENT_SETTINGS)
         Fix.BATTERY -> Intent(
             android.provider.Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS,
             android.net.Uri.parse("package:${ctx.packageName}"),

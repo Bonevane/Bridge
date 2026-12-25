@@ -21,19 +21,25 @@ final class Session {
     var onSize: ((Int, Int) -> Void)?
     var onEnd: ((String?) -> Void)?
     var onLog: ((String) -> Void)?
+    var onPhoneDark: (() -> Void)?         // an app, with the phone's own screen off: before Android 14 it may stay black
     var onClipboard: ((String) -> Void)?   // phone → Mac
 
     // MARK: Adaptive bitrate
     //
     // Each frame carries the phone's capture time (PTS). If frames arrive later
     // and later relative to their PTS, the link can't carry the bitrate: bits
-    // are queueing up somewhere between the encoder and us. The encoder can't
-    // change bitrate live, so we restart the stream one step lower (the window
-    // just gets a fresh keyframe). After a quiet stretch we step back up.
+    // are queueing up somewhere between the encoder and us. Then we ask the
+    // phone for a lower bitrate, and after a quiet stretch for a higher one. A
+    // phone app before 0.4.1 can't change it while the video runs: there the
+    // stream starts again, which takes a few seconds.
     private var baseOptions = ""
     private var targetBitrate = 0          // bits/s the user chose
     private(set) var level = 0             // 0 = target, 1 = half, 2 = quarter, 3 = eighth
     private var restarting = false
+    /// The phone can change the bitrate of a running video.
+    private var liveRate = false
+    /// This stream was opened in the small size of the lowest level.
+    private var openedSmall = false
     private var firstPts: Int64 = 0, firstArrival: Double = 0
     private var minLag: Double = .infinity
     private var slowSince: Double? = nil
@@ -90,7 +96,8 @@ final class Session {
 
     private func currentOptions() -> String {
         usingHEVC = Self.hevcWorks
-        var opts = "\(baseOptions) video_bit_rate=\(bitrate(at: level))" + (usingHEVC ? " video_codec=h265" : "")
+        var opts = "\(baseOptions) video_bit_rate=\(bitrate(at: level)) bridge_rate=1" + (usingHEVC ? " video_codec=h265" : "")
+        openedSmall = level >= 3
         if level >= 3 { opts += " max_size=720" }   // keep text readable at very low rates
         return opts
     }
@@ -106,6 +113,8 @@ final class Session {
         // The app is still open there, as you left it: starting it again could
         // take you back to its first page.
         let kept = words.contains("kept")
+        liveRate = words.contains("rate")
+        if words.contains("dark") { DispatchQueue.main.async { self.onPhoneDark?() } }
 
         // Both at once: each takes a few round trips through the tunnel.
         let a = app == nil ? try TCPStream(port: port) : nil
@@ -136,10 +145,18 @@ final class Session {
         Thread(block: { [weak self] in self?.readControl(c) }).start()
     }
 
-    /// Restarts the stream one bitrate level up or down. Called from the video thread.
+    /// Changes the bitrate level: live if the phone can, else by starting the
+    /// stream again (also to grow back from the small size). Called from the video thread.
     private func changeLevel(to newLevel: Int, reason: String) {
         guard !restarting, !stopped, newLevel != level, (0...3).contains(newLevel) else { return }
         level = newLevel
+        if liveRate, !(openedSmall && newLevel < 3) {
+            slowSince = nil
+            levelStart = Date().timeIntervalSince1970
+            onLog?("\(reason): bitrate → \(bitrate(at: level) / 1000) kbps, live")
+            send(ScrcpyProtocol.videoBitRate(Int32(bitrate(at: level))))
+            return
+        }
         restart("\(reason): bitrate → \(bitrate(at: level) / 1000) kbps")
     }
 
@@ -199,6 +216,8 @@ final class Session {
         let backlog = lag - minLag           // seconds of queued video, roughly
         PhoneFiles.noteVideoBacklog(backlog)
         if PhoneFiles.transferActive { slowSince = nil; return }   // the transfer backs off by itself
+        // After a step down, what was queued before it still has to come in.
+        if backlog > 0.35, level > 0, now - levelStart < 4 { slowSince = nil; return }
         if backlog > 0.35 {
             if slowSince == nil { slowSince = now }
             if now - slowSince! > 1.5, level < 3 {

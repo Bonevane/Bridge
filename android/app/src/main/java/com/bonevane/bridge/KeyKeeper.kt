@@ -171,15 +171,14 @@ object KeyKeeper {
      */
     fun setForever(ctx: Context, on: Boolean): String? = runCatching {
         if (!AdbToggle.isGranted(ctx)) return "Set up over USB first: Bridge needs that permission to change this."
-        val cr = ctx.contentResolver
         if (on) {
             val current = allowedMs(ctx)
-            Settings.Global.putLong(cr, "adb_allowed_connection_time", 0)
+            DebugSwitch.put(ctx, DebugSwitch.KEY_LIFETIME, 0)
             Prefs.setKeyForever(ctx, true, if (current > 0) current else DEFAULT_ALLOWED_MS)
             TunnelState.log("Debugging permissions set to never expire (every computer's)")
         } else {
             val restore = Prefs.savedConnectionTime(ctx).takeIf { it > 0 } ?: DEFAULT_ALLOWED_MS
-            Settings.Global.putLong(cr, "adb_allowed_connection_time", restore)
+            DebugSwitch.put(ctx, DebugSwitch.KEY_LIFETIME, restore)
             Prefs.setKeyForever(ctx, false, 0)
             TunnelState.log("Debugging permissions expire again after ${restore / 86_400_000} days unused")
         }

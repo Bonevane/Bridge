@@ -74,7 +74,41 @@ pub fn find(secret: &str, dir: &str, words: &str) -> Result<(String, Vec<Entry>)
 
 /// The user's Downloads folder: where files from the phone land unless another was chosen.
 pub fn downloads_dir() -> PathBuf {
-    std::env::var(if cfg!(windows) { "USERPROFILE" } else { "HOME" }).map(|h| PathBuf::from(h).join("Downloads")).unwrap_or_else(|_| PathBuf::from("."))
+    chosen_downloads().unwrap_or_else(|| {
+        std::env::var(if cfg!(windows) { "USERPROFILE" } else { "HOME" }).map(|h| PathBuf::from(h).join("Downloads")).unwrap_or_else(|_| PathBuf::from("."))
+    })
+}
+
+/// Where Windows says it is: it can be moved to another drive, or into OneDrive.
+#[cfg(windows)]
+fn chosen_downloads() -> Option<PathBuf> {
+    use windows::Win32::UI::Shell::{FOLDERID_Downloads, SHGetKnownFolderPath, KF_FLAG_DEFAULT};
+    unsafe {
+        let path = SHGetKnownFolderPath(&FOLDERID_Downloads, KF_FLAG_DEFAULT, None).ok()?;
+        let text = path.to_string().ok();
+        windows::Win32::System::Com::CoTaskMemFree(Some(path.0 as *const _));
+        text.map(PathBuf::from)
+    }
+}
+
+/// Where the desktop says it is: in other languages it's "Téléchargements", "下载"…
+#[cfg(target_os = "linux")]
+fn chosen_downloads() -> Option<PathBuf> {
+    let home = PathBuf::from(std::env::var_os("HOME")?);
+    let config = std::env::var_os("XDG_CONFIG_HOME").map(PathBuf::from).unwrap_or_else(|| home.join(".config"));
+    downloads_in(&std::fs::read_to_string(config.join("user-dirs.dirs")).ok()?, &home)
+}
+
+/// The line XDG_DOWNLOAD_DIR="$HOME/Downloads" in user-dirs.dirs. The home
+/// folder itself means "none".
+#[cfg(any(target_os = "linux", test))]
+fn downloads_in(user_dirs: &str, home: &Path) -> Option<PathBuf> {
+    let value = user_dirs.lines().find_map(|l| l.trim().strip_prefix("XDG_DOWNLOAD_DIR="))?.trim().trim_matches('"');
+    let path = match value.strip_prefix("$HOME") {
+        Some(rest) => home.join(rest.trim_start_matches('/')),
+        None => PathBuf::from(value),
+    };
+    (path.is_absolute() && path != home).then_some(path)
 }
 
 /// "photo.jpg" → "photo (1).jpg" …, so a download never overwrites a file.
@@ -242,11 +276,12 @@ impl Wanted {
 /// what's moving, and how far it is.
 pub fn fetch_all(secret: &str, job: u64, wanted: &[Wanted], into: &Path, report: &mut dyn FnMut(&str, u64, u64)) -> Result<String> {
     std::fs::create_dir_all(into).map_err(|e| here(format!("can't use {}", into.display()), e))?;
-    let mut files: Vec<(Wanted, PathBuf)> = Vec::new();
+    // The last one: whether it's part of a folder, which keeps its files' own dates.
+    let mut files: Vec<(Wanted, PathBuf, bool)> = Vec::new();
     for w in wanted {
         check(job)?;
         if !w.dir {
-            files.push((w.clone(), into.join(local_name(w.name()))));
+            files.push((w.clone(), into.join(local_name(w.name())), false));
             continue;
         }
         let top = free_name(into, &local_name(w.name()));
@@ -257,16 +292,17 @@ pub fn fetch_all(secret: &str, job: u64, wanted: &[Wanted], into: &Path, report:
             files.push((
                 Wanted { path: format!("{}/{}", w.path.trim_end_matches('/'), e.name), dir: false, size: e.size, modified_ms: e.modified_ms },
                 top.join(relative),
+                true,
             ));
         }
     }
     let count = files.len();
     // The bar is for all of them together; the label says which one it's on.
-    let all: u64 = files.iter().map(|(w, _)| w.size).sum();
+    let all: u64 = files.iter().map(|(w, _, _)| w.size).sum();
     let mut before = 0;
     let mut saved = String::new();
     let mut failed = Vec::new();
-    for (i, (w, target)) in files.iter().enumerate() {
+    for (i, (w, target, keep_date)) in files.iter().enumerate() {
         let base = before;
         before += w.size;
         let parent = target.parent().unwrap_or(into);
@@ -274,7 +310,7 @@ pub fn fetch_all(secret: &str, job: u64, wanted: &[Wanted], into: &Path, report:
         let target = free_name(parent, &target.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default());
         let label = if count > 1 { format!("{} of {count} · {}", i + 1, w.name()) } else { w.name().to_string() };
         let ask = |from: u64| format!("RECV {from}\t{}\t{}\t{}\n", w.size, w.modified_ms, w.path);
-        match persist(job, || receive(secret, job, w.size, w.modified_ms, &target, &ask, &mut |d, _| report(&label, base + d, all))) {
+        match persist(job, || receive(secret, job, w.size, w.modified_ms, *keep_date, &target, &ask, &mut |d, _| report(&label, base + d, all))) {
             Ok(()) => {}
             Err(e) if e.is::<Unsupported>() => pull(secret, job, &w.path, &target, &mut |d, _| report(&label, base + d, all))?,
             Err(e) if count > 1 && only_this_file(&e) => {
@@ -299,7 +335,7 @@ fn part_name(name: &str, size: u64, modified_ms: i64) -> String {
 
 /// Copies one phone file to `target`, going on from its part file if there is
 /// one. `ask` makes the command that requests the bytes from an offset on.
-fn receive(secret: &str, job: u64, size: u64, modified_ms: i64, target: &Path, ask: &dyn Fn(u64) -> String, report: &mut dyn FnMut(u64, u64)) -> Result<()> {
+fn receive(secret: &str, job: u64, size: u64, modified_ms: i64, keep_date: bool, target: &Path, ask: &dyn Fn(u64) -> String, report: &mut dyn FnMut(u64, u64)) -> Result<()> {
     check(job)?;
     // The size and date are in the name: a changed file starts afresh.
     let name = target.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
@@ -339,7 +375,9 @@ fn receive(secret: &str, job: u64, size: u64, modified_ms: i64, target: &Path, a
         done += n as u64;
         ticker.moved(done, total);
     }
-    if modified_ms > 0 {
+    // A single file is dated now, like any other download: with its own date, a
+    // year-old video ended up far down in Downloads, where nobody found it.
+    if keep_date && modified_ms > 0 {
         let _ = out.set_modified(std::time::UNIX_EPOCH + Duration::from_millis(modified_ms as u64));
     }
     drop(out);
@@ -418,7 +456,7 @@ pub fn collect(secret: &str, job: u64, file: &Shared, into: &Path, report: &mut 
     let name = if name.starts_with('.') { format!("phone-file{name}") } else { name };
     let target = free_name(into, &name);
     let ask = |from: u64| format!("SHAR GET\t{}\t{from}\n", file.id);
-    persist(job, || receive(secret, job, file.size, 0, &target, &ask, report))?;
+    persist(job, || receive(secret, job, file.size, 0, false, &target, &ask, report))?;
     let _ = crate::tunnel::control(secret, &format!("SHAR DONE\t{}", file.id), Duration::from_secs(15));
     Ok(target)
 }
@@ -612,6 +650,18 @@ pub fn human_size(bytes: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn finds_the_downloads_folder_in_any_language() {
+        let home = Path::new("/home/x");
+        let dirs = |line: &str| downloads_in(&format!("# made by xdg-user-dirs-update\nXDG_DESKTOP_DIR=\"$HOME/Bureau\"\n{line}\n"), home);
+        if cfg!(not(windows)) {
+            assert_eq!(dirs("XDG_DOWNLOAD_DIR=\"$HOME/T\u{e9}l\u{e9}chargements\""), Some(home.join("T\u{e9}l\u{e9}chargements")));
+            assert_eq!(dirs("XDG_DOWNLOAD_DIR=\"/data/dl\""), Some(PathBuf::from("/data/dl")));
+        }
+        assert_eq!(dirs("XDG_DOWNLOAD_DIR=\"$HOME/\""), None);
+        assert_eq!(dirs(""), None);
+    }
 
     #[test]
     fn names_from_the_phone_are_safe_here() {

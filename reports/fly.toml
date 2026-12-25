@@ -1,0 +1,24 @@
+# Receives "Report a problem". Deploy: fly deploy --ha=false   Read them: see reports.py
+# One machine, suspended until something arrives: it resumes at once and costs next to nothing.
+app = "bridge-reports"
+primary_region = "sin"
+
+[[mounts]]
+  source = "reports"
+  destination = "/data"
+  initial_size = "1gb"
+
+[http_service]
+  internal_port = 8080
+  force_https = true
+  auto_stop_machines = "suspend"
+  auto_start_machines = true
+  min_machines_running = 0
+  [http_service.concurrency]
+    type = "requests"
+    soft_limit = 20
+    hard_limit = 40
+
+[[vm]]
+  size = "shared-cpu-1x"
+  memory = "256mb"

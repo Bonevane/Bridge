@@ -123,8 +123,24 @@ object DaemonManager {
         return rest.substringBefore('\t') to rest.substringAfter('\t', "")
     }
 
+    private fun started(ctx: Context) {
+        Prefs.setNeedsWirelessDebugging(ctx, false)
+        TunnelState.macSeen()        // the 10 quiet minutes before a lock-down start here
+        Health.changed(ctx)
+    }
+
     /** Blocking; call from a background thread. Throws with a readable message on failure. */
     fun start(ctx: Context) {
+        try {
+            startHelper(ctx)
+        } catch (e: DebugSwitch.Refused) {
+            Prefs.setNeedsWirelessDebugging(ctx, true)
+            Health.changed(ctx)
+            throw e
+        }
+    }
+
+    private fun startHelper(ctx: Context) {
         val hello = probe()
         // Something holds the port but can't prove the secret: a helper from
         // before this handshake existed, one left over from a reinstall, or
@@ -134,8 +150,11 @@ object DaemonManager {
             // A daemon from before an app update still runs the old code from a
             // directory that no longer exists; replace it.
             val apk = it.substringAfter("apk=", "").substringBefore(' ')
-            if (apk == ctx.applicationInfo.sourceDir) { TunnelState.log("Daemon already running"); return }
+            if (apk == ctx.applicationInfo.sourceDir) { TunnelState.log("Daemon already running"); started(ctx); return }
             TunnelState.log("Daemon is from an older install; restarting it")
+            // Where only the helper may switch wireless debugging on, the old
+            // one has to do that for the new one before it goes.
+            if (DebugSwitch.refuses(ctx)) runCatching { DebugSwitch.put(ctx, DebugSwitch.WIFI, 1) }
             call("QUIT", timeoutMs = 2000)
             Thread.sleep(500)
         }
@@ -187,6 +206,7 @@ object DaemonManager {
         for (attempt in 1..20) {
             probe()?.let {
                 TunnelState.log("Daemon up: $it")
+                started(ctx)
                 TunnelService.current?.ble?.sendStatus()
                 return
             }
@@ -214,7 +234,7 @@ object DaemonManager {
             TunnelState.log("Disconnect on cellular: keeping the daemon (no Wi-Fi to restart it)")
             return "kept ready: phone is on cellular"
         }
-        AdbToggle.set(ctx, false)
+        if (!AdbToggle.set(ctx, false)) return "couldn't turn USB debugging off; turn it off in Developer options"
         TunnelState.log("Daemon stopped")
         TunnelService.current?.ble?.sendStatus()
         return "stopped, USB debugging off"

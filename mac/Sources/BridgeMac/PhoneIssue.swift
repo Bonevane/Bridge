@@ -14,6 +14,7 @@ struct PhoneIssue: Identifiable {
     var short: String {
         switch kind {
         case "keylost", "nogrant": return "Permission lost. Plug the phone in once to fix it."
+        case "adbblocked": return "Turn on Wireless debugging on the phone"
         case "keyexp", "keycheck": return title.replacingOccurrences(of: "Bridge's permission on the phone", with: "The phone's permission")
         case "nolistener": return "Notifications stopped. Open Bridge on the phone to fix it."
         default: return title
@@ -40,6 +41,10 @@ struct PhoneIssue: Identifiable {
             title = "The phone can't switch USB debugging"
             detail = "Bridge's permission on the phone is gone, usually after reinstalling it. Plug the phone in and use Set Up Over USB."
             isError = true; action = .setUpOverUSB
+        case "adbblocked":
+            title = "The phone needs Wireless debugging turned on"
+            detail = "Android doesn't let Bridge do it on this phone. Turn it on in the phone's Developer options, on Wi-Fi. Bridge gets ready and turns it off again."
+            isError = true; action = .onPhone
         case "keyexp":
             // -1: probably lapsed already; 0: today; N: in N+1 days.
             if let days = arg, days > 0 {
@@ -57,7 +62,7 @@ struct PhoneIssue: Identifiable {
             isError = false; action = .renew
         case "nolistener":
             title = "The phone isn't sending notifications"
-            detail = "Notification access is on, but Android isn't running Bridge's listener. Open Bridge on the phone and tap Fix (on Xiaomi, turn on Autostart)."
+            detail = "Notification access is on, but Android isn't running Bridge's listener. Open Bridge on the phone and tap Fix (if the phone has an Autostart setting, allow Bridge there)."
             isError = true; action = .onPhone
         case "notifoff":
             title = "Notification access is off on the phone"
@@ -65,7 +70,7 @@ struct PhoneIssue: Identifiable {
             isError = false; action = .onPhone
         case "autostart":
             title = "Autostart is off on the phone"
-            detail = "Xiaomi phones stop Bridge in the background without it. Turn it on from Bridge on the phone."
+            detail = "The phone stops Bridge in the background without it. Turn it on from Bridge on the phone."
             isError = false; action = .onPhone
         case "battery":
             title = "Battery use is restricted on the phone"

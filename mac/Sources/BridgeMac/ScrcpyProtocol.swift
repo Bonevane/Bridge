@@ -79,6 +79,9 @@ enum ScrcpyProtocol {
     }
 
     /// Ask the phone to send its current clipboard back (arrives as a device message).
+    /// Bridge's own (scrcpy-server.patch): a new bit rate for the running video.
+    static func videoBitRate(_ bits: Int32) -> [UInt8] { [100] + be(bits) }
+
     static func getClipboard() -> [UInt8] { [getClipboardType, 0] }
 
     static func back(down: Bool) -> [UInt8] { [backOrScreenOn, down ? actionDown : actionUp] }

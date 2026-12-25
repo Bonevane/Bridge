@@ -72,6 +72,8 @@ final class BluetoothLink: NSObject {
     private var probedAt: Date?
     /// Our half of the handshake: the nonce the phone must sign back.
     private var ourNonce: String?
+    /// The challenge it goes with.
+    private var theirNonce: String?
     /// Subscribe attempts refused for want of pairing, on this connection.
     private var subscribeRetries = 0
     /// Set once the phone has proved it knows the pairing secret.
@@ -390,7 +392,10 @@ final class BluetoothLink: NSObject {
         }
         switch words[0] {
         case "challenge":
-            let nonce = Self.nonce()
+            // The phone says it again when our answer is late. The same answer
+            // then: a new nonce would spoil the "ok" that may be on its way.
+            let nonce = words[1] == theirNonce ? ourNonce ?? Self.nonce() : Self.nonce()
+            theirNonce = words[1]
             ourNonce = nonce
             send(type: Self.typeCommand, text: "auth \(Self.hmac(secret, words[1])) \(nonce)")
         case "ok":

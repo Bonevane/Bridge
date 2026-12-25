@@ -8,9 +8,9 @@ import java.io.OutputStream
 /**
  * Clicks and scrolling for an app in its own window.
  *
- * scrcpy films the app's screen through a mirror of its own, and sends clicks
- * to that mirror. The mirror sleeps whenever the phone does, and then swallows
- * them. So the helper picks them out of the computer's messages and hands them
+ * scrcpy may film the app's screen through a mirror of its own (see ScreenDoor
+ * for when it doesn't), and then sends clicks to that mirror. The mirror sleeps
+ * whenever the phone does, and swallows them. So the helper picks them out of the computer's messages and hands them
  * to the process that owns the app's screen (AppScreen), which delivers them
  * there. Everything else (keys, text, clipboard…) goes on to scrcpy as it came.
  */
@@ -87,6 +87,7 @@ internal object AppInput {
             5, 6, 7, 11, 15, 17 -> none to 0      // panels, rotate, keyboard settings, new key frame
             9 -> counted(9, 4)                    // clipboard text
             16 -> counted(0, 1)                   // open an app
+            100 -> none to 4                      // Bridge's own: a new video bit rate (scrcpy-server.patch)
             else -> null
         }
     }

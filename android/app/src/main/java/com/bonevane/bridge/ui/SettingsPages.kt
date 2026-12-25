@@ -4,12 +4,14 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.BatteryAlert
 import androidx.compose.material.icons.rounded.Bluetooth
 import androidx.compose.material.icons.rounded.Bolt
+import androidx.compose.material.icons.rounded.BugReport
 import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.Description
 import androidx.compose.material.icons.rounded.DoNotDisturbOn
@@ -18,19 +20,26 @@ import androidx.compose.material.icons.rounded.Notifications
 import androidx.compose.material.icons.rounded.NotificationsActive
 import androidx.compose.material.icons.rounded.RestartAlt
 import androidx.compose.material.icons.rounded.Share
+import androidx.compose.material.icons.rounded.Smartphone
 import androidx.compose.material.icons.rounded.VolumeOff
 import androidx.compose.material.icons.rounded.VpnKey
 import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.ExperimentalMaterial3ExpressiveApi
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -41,7 +50,11 @@ import androidx.compose.ui.unit.dp
 import com.bonevane.bridge.Access
 import com.bonevane.bridge.NotificationFilter
 import com.bonevane.bridge.Prefs
+import com.bonevane.bridge.Report
 import com.bonevane.bridge.TunnelState
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 // The pages behind the home screen: Notifications, Settings, and the two
 // inside Settings (Permissions and Activity log).
@@ -82,7 +95,7 @@ internal fun NotificationsPage(tick: Int, onBack: () -> Unit) = Page("Notificati
 @Composable
 internal fun SettingsPage(
     tick: Int, version: String, actions: Actions, accessItems: List<Access>,
-    onBack: () -> Unit, onPermissions: () -> Unit, onLog: () -> Unit,
+    onBack: () -> Unit, onPermissions: () -> Unit, onLog: () -> Unit, onReport: () -> Unit,
 ) = Page("Settings", onBack) {
     val context = LocalContext.current
     var keepReady by remember(tick) { mutableStateOf(Prefs.keepReady(context)) }
@@ -109,6 +122,7 @@ internal fun SettingsPage(
         }
         item { ActionRow(Icons.Rounded.VpnKey, "New identity", "Unpairs every computer", { newIdentity = true }) }
         item { ActionRow(Icons.Rounded.Description, "Activity log", null, onLog) }
+        item { ActionRow(Icons.Rounded.BugReport, "Report a problem", null, onReport) }
     }
     About(version, actions.openLink)
 
@@ -169,6 +183,51 @@ internal fun AccessRow(item: Access, tick: Int, onGrant: (Access) -> Unit) {
             else -> FilledTonalButton(onClick = { onGrant(item) }) { Text("Allow") }
         }
     }
+}
+
+/** Tell Bridge's maker what's wrong. Nothing goes anywhere until you tap Send. */
+@OptIn(ExperimentalMaterial3ExpressiveApi::class)
+@Composable
+internal fun ReportPage(onBack: () -> Unit) = Page("Report a problem", onBack) {
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    var message by rememberSaveable { mutableStateOf("") }
+    var contact by rememberSaveable { mutableStateOf("") }
+    var withLog by rememberSaveable { mutableStateOf(true) }
+    var sending by remember { mutableStateOf(false) }
+    var refused by remember { mutableStateOf(false) }
+    /** The title once it's gone, or kept for later. */
+    var done by rememberSaveable { mutableStateOf<String?>(null) }
+
+    done?.let { title ->
+        Section { item { BaseRow(Icons.Rounded.CheckCircle, title, if (contact.isBlank()) null else "You may get a reply") } }
+        SheetButton("Done", onBack)
+        return@Page
+    }
+    OutlinedTextField(message, { message = it.take(5000) }, Modifier.fillMaxWidth(), label = { Text("What went wrong?") },
+                      minLines = 5, shape = MaterialTheme.shapes.large, enabled = !sending)
+    OutlinedTextField(contact, { contact = it.take(200) }, Modifier.fillMaxWidth(), label = { Text("Email or username, for a reply") },
+                      supportingText = { Text("Optional") }, singleLine = true, shape = MaterialTheme.shapes.large, enabled = !sending)
+    Section {
+        item { SwitchRow(Icons.Rounded.Description, "Include the activity log", "May contain names of apps, files and devices", withLog) { withLog = it } }
+        item { BaseRow(Icons.Rounded.Smartphone, "Also sent", Report.facts(context)) }
+    }
+    if (refused) Text("Couldn't send it. Try a shorter text", color = MaterialTheme.colorScheme.error, modifier = Modifier.padding(horizontal = 12.dp))
+    Button(
+        onClick = {
+            sending = true; refused = false
+            scope.launch {
+                when (withContext(Dispatchers.IO) { Report.send(context, message.trim(), contact.trim(), withLog) }) {
+                    Report.Outcome.SENT -> done = "Sent, thank you"
+                    Report.Outcome.KEPT -> done = "Saved. Bridge sends it when it can"
+                    Report.Outcome.REFUSED -> refused = true
+                }
+                sending = false
+            }
+        },
+        enabled = message.isNotBlank() && !sending, shapes = ButtonDefaults.shapes(),
+        modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp),
+    ) { Text(if (sending) "Sending…" else "Send") }
 }
 
 @Composable

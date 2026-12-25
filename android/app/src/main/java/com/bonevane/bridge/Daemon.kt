@@ -139,6 +139,7 @@ object Daemon {
             "AUTHCODES" -> authCodes(s)
             "WALLPAPER" -> wallpaper(s, rest)
             "ENDSESSIONS" -> endSessions(s)
+            "SETTING" -> changeSetting(s, rest.trim().split(' '))
             "CLOSEAPP" -> reply(s, "OK closed ${screens.close(rest.trim().ifEmpty { null })}")
             "APPLEFT" -> reply(s, if (screens.hasLeft(rest.trim())) "OK yes" else "OK no")
             "PULL" -> pull(s, rest.trim())
@@ -149,6 +150,23 @@ object Daemon {
             "QUIT" -> { log("quit requested"); reply(s, "OK bye"); System.exit(0) }
             else -> s.getOutputStream().write("ERR unknown command\n".toByteArray())
         }
+    }
+
+    /**
+     * A debugging setting Android won't let the app change (see [DebugSwitch]).
+     * Off means adbd may take us down with it, so the answer goes first then.
+     */
+    private fun changeSetting(s: Socket, words: List<String>) {
+        if (words.size != 2 || !DebugSwitch.isAllowed(words[0], words[1])) { reply(s, "ERR not a setting to change"); return }
+        fun put() = ProcessBuilder("settings", "put", "global", words[0], words[1]).redirectErrorStream(true).start().run {
+            val said = inputStream.bufferedReader().readText().trim()
+            if (waitFor() == 0 && said.isEmpty()) "OK" else "ERR ${said.lineSequence().firstOrNull()}"
+        }
+        if (words[0] == DebugSwitch.USB && words[1] == "0") {
+            reply(s, "OK")
+            s.shutdownOutput()
+            log("USB debugging off: ${put()}")
+        } else reply(s, put())
     }
 
     /** Spawns scrcpy-server and pipes its video socket to [s]. Blocks for the session. */
@@ -169,12 +187,14 @@ object Daemon {
             }
             answer
         } else null
-        if (joined == null) { film(s, words.filterNot { it.startsWith("bridge_app=") }, ""); return }
+        // A computer that can change the quality of a running video asks whether we can too.
+        val live = (if ("bridge_rate=1" in words) " rate" else "") + (if ("bridge_dark=1" in words) " dark" else "")
+        if (joined == null) { film(s, words.filterNot { it.startsWith("bridge_") }, live); return }
         val (screen, stillThere) = joined
         try {
-            val rest = words.filterNot { it.startsWith("bridge_app=") || it.startsWith("new_display=") || it.startsWith("vd_") }
+            val rest = words.filterNot { it.startsWith("bridge_") || it.startsWith("new_display=") || it.startsWith("vd_") }
             // "kept": the app is still there as you left it, so don't start it again.
-            film(s, rest + "display_id=${screen.id}", if (stillThere) " kept" else "", screen)
+            film(s, rest + "display_id=${screen.id}", (if (stillThere) " kept" else "") + live, screen)
         } finally { screens.leave(screen) }
     }
 
@@ -189,7 +209,7 @@ object Daemon {
             "scid=$scid", "tunnel_forward=true", "audio_codec=aac",
             "send_dummy_byte=false", "log_level=info"
         )
-        args += wanted
+        args += if (android.os.Build.VERSION.SDK_INT >= 33) wanted else soundBefore13(wanted)
         // An app in its own window comes without sound: the phone's sound is
         // one stream, and the mirroring window may be playing it already.
         val silent = "audio=false" in wanted
@@ -198,6 +218,7 @@ object Daemon {
             environment()["CLASSPATH"] = jar
             redirectErrorStream(true)
             redirectOutput(File("/data/local/tmp/scrcpy-server.log"))
+            if (screen != null && screen.share()) environment()["BRIDGE_DIRECT"] = "${screen.id}"
         }.start()
         log("session $scid: started scrcpy-server (${args.drop(4).joinToString(" ")})")
 
@@ -234,6 +255,14 @@ object Daemon {
             process.destroy()
         }
     }
+
+    /**
+     * Before Android 13 there's no copying the sound while the phone plays it
+     * too, and scrcpy gave none at all when asked to. Its other way takes the
+     * sound along: it plays on the computer only.
+     */
+    private fun soundBefore13(wanted: List<String>) =
+        wanted.filterNot { it.startsWith("audio_dup=") }.map { if (it == "audio_source=playback") "audio_source=output" else it }
 
     /** Pipes a running session's audio stream to [s]. */
     private fun audio(s: Socket, scid: String) {
@@ -722,17 +751,24 @@ object Daemon {
     /**
      * IMGR: pictures copied on the phone, for as long as the stream is open.
      * Each comes as "<size> <mime>\n" and the bytes. scrcpy's clipboard only
-     * carries text. Asks once a second whether the clipboard changed (which
-     * reads only its label and type), and reads it only when it's a picture.
+     * carries text. Android says when something was copied; then this looks at
+     * its label and type, and reads it only when it's a picture. (A phone that
+     * won't tell us is asked every other second instead.)
      */
     private fun clipImages(s: Socket) {
         val clipboard = runCatching { ShellClipboard() }.getOrElse { reply(s, "ERR ${it.message}"); return }
         reply(s, "OK")
         var open = true
         hangUpWhenClosed(s) { open = false }
+        val copied = java.util.concurrent.Semaphore(0)
+        val stopListening = clipboard.listen { copied.release() }
+        if (stopListening == null) log("can't be told about copies; looking every 2 s")
         var last = runCatching { clipboard.description()?.timestamp }.getOrNull()    // not what was there already
-        while (open) {
-            Thread.sleep(1000)
+        try { while (open) {
+            // Woken by a copy. Otherwise only now and then, to see whether anyone still listens.
+            if (stopListening == null) Thread.sleep(2000)
+            else if (!copied.tryAcquire(60, java.util.concurrent.TimeUnit.SECONDS)) continue
+            copied.drainPermits()
             val d = runCatching { clipboard.description() }.getOrNull() ?: continue
             if (d.timestamp == last) continue
             last = d.timestamp
@@ -753,7 +789,7 @@ object Daemon {
                 s.getOutputStream().apply { write("${bytes.size} $mime\n".toByteArray()); write(bytes); flush() }
                 log("copied picture sent: ${bytes.size} bytes")
             }.onFailure { log("copied picture not sent: $it") }
-        }
+        } } finally { stopListening?.invoke() }
     }
 
     /** Reads another app's picture. Reading the clipboard is what gives us leave to. */
@@ -772,7 +808,10 @@ object Daemon {
         return out.toByteArray()
     }
 
-    /** Small pictures as they are; big ones as a JPEG of at most 2560 px, so pasting doesn't take minutes. */
+    /**
+     * Small pictures as they are; big ones as a JPEG of at most 2560 px, so pasting doesn't take minutes.
+     * See-through ones as a PNG, which JPEG would fill in with black: bigger, so smaller in pixels if need be.
+     */
     private fun smaller(raw: ByteArray): Pair<String, ByteArray> {
         val o = android.graphics.BitmapFactory.Options().apply { inJustDecodeBounds = true }
         android.graphics.BitmapFactory.decodeByteArray(raw, 0, raw.size, o)
@@ -780,8 +819,28 @@ object Daemon {
         if (raw.size <= 600_000 && (mime == "image/png" || mime == "image/jpeg")) return mime to raw
         val b = Upright.decode(raw, 2560) ?: error("can't decode it")
         val out = java.io.ByteArrayOutputStream()
+        if (seeThrough(b)) {
+            var picture = b
+            while (true) {
+                out.reset()
+                picture.compress(android.graphics.Bitmap.CompressFormat.PNG, 100, out)
+                if (out.size() <= 2_000_000 || maxOf(picture.width, picture.height) <= 800) return "image/png" to out.toByteArray()
+                picture = android.graphics.Bitmap.createScaledBitmap(picture, picture.width * 7 / 10, picture.height * 7 / 10, true)
+            }
+        }
         b.compress(android.graphics.Bitmap.CompressFormat.JPEG, 88, out)
         return "image/jpeg" to out.toByteArray()
+    }
+
+    /** Whether any of it really is: many a PNG could be, and isn't. */
+    private fun seeThrough(b: android.graphics.Bitmap): Boolean {
+        if (!b.hasAlpha()) return false
+        val row = IntArray(b.width)
+        for (y in 0 until b.height) {
+            b.getPixels(row, 0, b.width, 0, y, b.width, 1)
+            if (row.any { it ushr 24 < 250 }) return true
+        }
+        return false
     }
 
     /** A JPEG of about 128 px, decoded small from the start so a 50 MP photo costs little. */

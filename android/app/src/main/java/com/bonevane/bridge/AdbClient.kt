@@ -67,8 +67,14 @@ class AdbClient(private val host: String, private val port: Int, private val key
     private lateinit var input: DataInputStream
     private lateinit var output: DataOutputStream
 
-    /** [waitForUserMs]: how long to sit on the "Allow USB debugging?" dialog. */
-    fun connect(timeoutMs: Int = 5000, waitForUserMs: Int = 30_000) {
+    /** adbd doesn't know our key, and we were told not to ask for it. */
+    class NotTrusted : Exception("adbd doesn't know this key")
+
+    /**
+     * [waitForUserMs]: how long to sit on the "Allow USB debugging?" dialog.
+     * [ask] = false: don't bring that dialog up, throw [NotTrusted] instead.
+     */
+    fun connect(timeoutMs: Int = 5000, waitForUserMs: Int = 30_000, ask: Boolean = true) {
         // Not `Socket().apply { … }`: inside apply, `port` would mean Socket.port (0).
         socket = Socket()
         socket.tcpNoDelay = true
@@ -95,6 +101,7 @@ class AdbClient(private val host: String, private val port: Int, private val key
             write(A_AUTH, AUTH_SIGNATURE, 0, key.sign(msg.data))
             msg = read()
             if (msg.command != A_CNXN) {
+                if (!ask) throw NotTrusted()
                 // Unknown key: offer it. The user must tap "Allow" on the phone.
                 write(A_AUTH, AUTH_RSAPUBLICKEY, 0, key.adbPublicKey)
                 msg = read()

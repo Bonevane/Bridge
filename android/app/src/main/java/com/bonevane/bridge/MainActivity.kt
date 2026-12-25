@@ -5,6 +5,7 @@ import android.content.ClipboardManager
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.net.Uri
+import android.os.Build
 import android.os.Bundle
 import android.provider.Settings
 import android.widget.Toast
@@ -42,6 +43,7 @@ class MainActivity : ComponentActivity() {
         enableEdgeToEdge()
         handleIntent(intent)
         accessState = Access.all(this)
+        Report.retry(applicationContext)
 
         setContent {
             BridgeTheme {
@@ -111,8 +113,12 @@ class MainActivity : ComponentActivity() {
         openLink = { url -> runCatching { startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url))) } },
     )
 
+    /** Android's question about our key came in front of this screen. */
+    private var questionShown = false
+
     override fun onPause() {
         visible = false
+        if (keyQuestion != null) questionShown = true
         super.onPause()
     }
 
@@ -134,6 +140,7 @@ class MainActivity : ComponentActivity() {
         // while Autostart was off and won't try again by itself. Not while
         // Bridge is Off: Stop everything let go of it on purpose.
         if (Prefs.wantRunning(this)) rebindNotificationListener()
+        if (questionShown) { questionShown = false; noticeCancelledQuestion() }
     }
 
     override fun onNewIntent(intent: Intent) {
@@ -182,20 +189,72 @@ class MainActivity : ComponentActivity() {
      * put adbd in TCP mode for a moment; connecting to it from here with the
      * legacy (non-TLS) protocol makes adbd show "Allow USB debugging?" for
      * this key. Once the user ticks it, every later wireless bootstrap works.
+     *
+     * Without the tick at "Always allow" it's good for one connection, which
+     * looks the same from here. So connect once more and see whether adbd knows
+     * the key; if not, ask again, and say what to tick.
      */
     private fun authorizeKey() {
+        if (TunnelState.keyAsk in listOf("asking", "again")) return
+        TunnelState.keyAsk = "asking"
         Thread {
-            TunnelState.log("Asking adbd to trust Bridge's key: tap Allow on the phone")
-            runCatching {
-                AdbClient("127.0.0.1", 5555, AdbKey.load(this)).use { it.connect(waitForUserMs = 120_000) }
-            }.onSuccess {
-                Prefs.setAdbKeyAuthorized(this, true)
-                KeyKeeper.markUsed(this, null)
-                TunnelState.log("adbd trusts Bridge's key now")
-            }.onFailure {
-                TunnelState.log("Key not accepted: ${it.message}")
+            var allowed = 0
+            while (allowed < 2) {
+                TunnelState.log("Asking adbd to trust Bridge's key: tap Allow on the phone")
+                val answer = runCatching {
+                    val adb = AdbClient("127.0.0.1", 5555, AdbKey.load(this))
+                    keyQuestion = adb
+                    adb.use { it.connect(waitForUserMs = 110_000) }
+                }
+                keyQuestion = null
+                if (answer.isFailure) {
+                    TunnelState.log("Key not accepted: ${answer.exceptionOrNull()?.message}")
+                    TunnelState.keyAsk = "refused"
+                    return@Thread
+                }
+                if (keyIsSaved()) {
+                    Prefs.setAdbKeyAuthorized(this, true)
+                    KeyKeeper.markUsed(this, null)
+                    TunnelState.log("adbd trusts Bridge's key now")
+                    TunnelState.keyAsk = ""
+                    return@Thread
+                }
+                allowed++
+                TunnelState.log("Allowed, but only this once ($allowed)")
+                if (allowed < 2) {
+                    TunnelState.keyAsk = "again"
+                    runOnUiThread { Toast.makeText(this, "Once more, and tick “Always allow”", Toast.LENGTH_LONG).show() }
+                }
             }
+            // Good enough for now: the computer starts the helper over the cable.
+            // It can't be started again without the key, which Health says.
+            Prefs.setKeyLost(this)
+            TunnelState.keyAsk = "once"
         }.start()
+    }
+
+    /** Whether adbd knows Bridge's key by itself. Android saves it a moment after you tap. */
+    private fun keyIsSaved(): Boolean {
+        for (attempt in 1..5) {
+            Thread.sleep(700)
+            val known = runCatching { AdbClient("127.0.0.1", 5555, AdbKey.load(this)).use { it.connect(waitForUserMs = 5_000, ask = false) } }
+            if (known.isSuccess) return true
+        }
+        return false
+    }
+
+    /** The connection that waits for an answer to Android's question. */
+    @Volatile private var keyQuestion: AdbClient? = null
+
+    /**
+     * Android's question covers this screen, and it says nothing when you tap
+     * Cancel. But then this screen is in front again with no answer.
+     */
+    private fun noticeCancelledQuestion() {
+        val question = keyQuestion ?: return
+        window.decorView.postDelayed({
+            if (visible && keyQuestion === question) runCatching { question.close() }
+        }, 3_000)
     }
 
     private fun rebindNotificationListener() {
@@ -219,10 +278,9 @@ class MainActivity : ComponentActivity() {
             requestPermissions(missing.toTypedArray(), 2)
             return
         }
-        item.intent?.let { intent ->
-            runCatching { startActivity(intent) }
-                .recoverCatching { startActivity(item.fallback ?: throw it) }
-                .onFailure { Toast.makeText(this, "Couldn't open that screen", Toast.LENGTH_SHORT).show() }
+        val screens = listOfNotNull(item.intent) + item.fallbacks
+        if (screens.isNotEmpty() && screens.none { runCatching { startActivity(it) }.isSuccess }) {
+            Toast.makeText(this, "Couldn't open that screen", Toast.LENGTH_SHORT).show()
         }
     }
 
@@ -233,7 +291,7 @@ class MainActivity : ComponentActivity() {
     private fun currentTicket(): String? = TunnelState.ticket ?: Prefs.ticket(this)
 
     private fun copyTicket() {
-        val ticket = currentTicket() ?: return
+        val ticket = currentTicket() ?: return makeTicket()
         // Ticket and pairing secret together: the Mac needs both, and the
         // copy-paste route is the only one that doesn't go over the cable.
         getSystemService(ClipboardManager::class.java)
@@ -245,6 +303,20 @@ class MainActivity : ComponentActivity() {
                 }
             })
         Toast.makeText(this, "Copied. It works like a password, so keep it private.", Toast.LENGTH_LONG).show()
+    }
+
+    /** Only the tunnel makes a ticket, so it runs for as long as that takes. The mode you chose stays. */
+    private fun makeTicket() {
+        Toast.makeText(this, "Making a ticket…", Toast.LENGTH_SHORT).show()
+        TunnelService.setTunnel(this, true, remember = false)
+        Thread {
+            for (i in 1..60) { if (currentTicket() != null) break; Thread.sleep(500) }
+            runOnUiThread {
+                if (currentTicket() != null) copyTicket()
+                else Toast.makeText(this, "Couldn't make a ticket. Is the phone online?", Toast.LENGTH_LONG).show()
+                if (TunnelState.openStreams.get() == 0) TunnelService.settleTunnelAfterSession(this)
+            }
+        }.start()
     }
 
     private fun newIdentity() {

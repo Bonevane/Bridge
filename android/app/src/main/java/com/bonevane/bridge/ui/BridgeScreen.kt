@@ -139,7 +139,7 @@ class HelperState {
     var failed by mutableStateOf(false)
 }
 
-private enum class Screen { SETUP, HOME, NOTIFICATIONS, SETTINGS, PERMISSIONS, LOG }
+private enum class Screen { SETUP, HOME, NOTIFICATIONS, SETTINGS, PERMISSIONS, LOG, REPORT }
 
 /** Everything the phone app shows. */
 @Composable
@@ -169,7 +169,7 @@ fun BridgeScreen(actions: Actions, version: String, accessItems: List<Access>) {
     }
     fun parent() = when (screen) {
         Screen.SETUP, Screen.HOME -> null
-        Screen.PERMISSIONS, Screen.LOG -> Screen.SETTINGS
+        Screen.PERMISSIONS, Screen.LOG, Screen.REPORT -> Screen.SETTINGS
         else -> Screen.HOME
     }
     fun back() { parent()?.let { screen = it } }
@@ -181,14 +181,16 @@ fun BridgeScreen(actions: Actions, version: String, accessItems: List<Access>) {
         deeper = { from, to -> to.ordinal > from.ordinal },
     ) { shown ->
         when (shown) {
-            Screen.SETUP -> SetupScreen(tick, accessItems, grant, onDone = { Prefs.setOnboarded(context); screen = Screen.HOME })
+            Screen.SETUP -> SetupScreen(tick, accessItems, grant, onCopyTicket = actions.copyTicket, onDone = { Prefs.setOnboarded(context); screen = Screen.HOME })
             Screen.HOME -> Home(tick, mode, helper, actions, accessItems, grant,
                                 onNotifications = { screen = Screen.NOTIFICATIONS }, onSettings = { screen = Screen.SETTINGS })
             Screen.NOTIFICATIONS -> NotificationsPage(tick, ::back)
             Screen.SETTINGS -> SettingsPage(tick, version, actions, accessItems, ::back,
-                                            onPermissions = { screen = Screen.PERMISSIONS }, onLog = { screen = Screen.LOG })
+                                            onPermissions = { screen = Screen.PERMISSIONS }, onLog = { screen = Screen.LOG },
+                                            onReport = { screen = Screen.REPORT })
             Screen.PERMISSIONS -> PermissionsPage(tick, accessItems, grant, ::back)
             Screen.LOG -> LogPage(tick, actions, ::back)
+            Screen.REPORT -> ReportPage(::back)
         }
     }
     restricted?.let { access ->
@@ -305,10 +307,8 @@ private fun Home(
                           onClick = { adding = false; cable = CableHelp.ADD })
             }
             item {
-                val ready = (TunnelState.ticket ?: Prefs.ticket(context)) != null
-                ActionRow(Icons.Rounded.ContentCopy, "With a ticket",
-                          if (ready) "Copy, then paste it on the computer" else "Turn on Anywhere once to get one",
-                          onClick = { if (ready) { actions.copyTicket(); adding = false } }, trailing = Icons.Rounded.ContentCopy)
+                ActionRow(Icons.Rounded.ContentCopy, "With a ticket", "Copy, then paste it on the computer",
+                          onClick = { actions.copyTicket(); adding = false }, trailing = Icons.Rounded.ContentCopy)
             }
         }
     }

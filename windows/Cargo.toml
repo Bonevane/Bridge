@@ -1,6 +1,6 @@
 [package]
 name = "bridge-windows"
-version = "0.4.0"
+version = "0.4.1"
 edition = "2021"
 description = "Bridge for Windows and Linux: your Android phone on your PC"
 license = "Apache-2.0"

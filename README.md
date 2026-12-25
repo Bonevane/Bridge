@@ -104,11 +104,15 @@ See the [full architecture](docs/how-it-works.md) or [build it from source](docs
 
 ## <img src="https://api.iconify.design/material-symbols/map-rounded.svg?color=%234F9CF9" width="24" height="24" valign="middle">&nbsp; Roadmap
 
-- Desktop mode
-- Stable Linux version
-- More authenticator apps: 2FAS, Ente Auth, Proton Pass, Bitwarden and Microsoft
-- Automatic pause for banking apps
-- Approving new computers on the phone
+<p align="center">
+  <img src="assets/bridge-roadmap.png" width="100%" alt="0.1: mirroring, notifications, clipboard, Mac app. 0.2: Windows app, Mac and PC at once. 0.3: files, media, auth codes, Linux alpha. 0.4: app windows, new design, own relay. Next, 0.5: desktop mode. The rest is listed below." />
+</p>
+
+- [ ] Desktop mode
+- [ ] Stable Linux version
+- [ ] More authenticator apps: 2FAS, Ente Auth, Proton Pass, Bitwarden and Microsoft
+- [ ] Automatic pause for banking apps
+- [ ] Approving new computers on the phone
 
 To report a bug, use **Report a problem** in Bridge's Settings or [open an issue](https://github.com/Bonevane/Bridge/issues).
 

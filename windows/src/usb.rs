@@ -21,7 +21,7 @@ use crate::tunnel::NoWindow;
 use anyhow::{anyhow, bail, Result};
 use std::process::{Command, Stdio};
 use std::sync::mpsc::Sender;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 const PACKAGE: &str = "com.bonevane.bridge";
 const ACTIVITY: &str = "com.bonevane.bridge/.MainActivity";
@@ -146,18 +146,176 @@ fn extract(field: &str, output: &str) -> Option<String> {
 pub fn set_up(events: Sender<Event>) {
     std::thread::spawn(move || {
         let result = flow(&events);
+        let done = result.is_ok();
         let _ = events.send(Event::UsbDone(result.map_err(|e| format!("{e:#}"))));
+        if done {
+            watch_bluetooth(&events);
+        }
     });
 }
 
-fn progress(events: &Sender<Event>, text: &str) {
-    crate::log!("usb", "{text}");
-    let _ = events.send(Event::UsbProgress(text.to_string()));
+/// The phone refused what setup has to give Bridge: the switch its maker hides that behind.
+fn blocked_grant(brand: &str) -> String {
+    let what = match brand.trim().to_lowercase().as_str() {
+        "xiaomi" | "redmi" | "poco" => "turn on “USB debugging (Security settings)” (Xiaomi asks for a SIM and a Mi account)",
+        "oppo" | "realme" | "oneplus" => "turn on “Disable permission monitoring”",
+        "meizu" => "turn off “Flyme payment protection”",
+        _ => "look for a switch about security or permissions for USB debugging",
+    };
+    format!("This phone blocks the last setup step. In its Developer options, {what}, then try again.")
 }
 
-fn flow(events: &Sender<Event>) -> Result<Credentials> {
+/// Brings Android's question back. After a Cancel it doesn't ask again by
+/// itself, and from here that looks the same as nobody having answered yet.
+pub fn ask_again() {
+    std::thread::spawn(|| {
+        if let Ok(adb) = adb() {
+            crate::log!("usb", "asking the phone again");
+            run(&adb, &["reconnect", "offline"]);
+        }
+    });
+}
+
+/// For a few minutes after setup: the phone can say that its Bluetooth is off
+/// for as long as it's plugged in.
+fn watch_bluetooth(events: &Sender<Event>) {
+    let Ok(adb) = adb() else { return };
+    let mut last = None;
+    for _ in 0..90 {
+        let phone = usb_devices(&run(&adb, &["devices", "-l"])).into_iter().find(|p| p.state == "device");
+        let on = match &phone {
+            Some(p) => !run(&adb, &["-s", &p.serial, "shell", "content", "query", "--uri", TICKET_URI]).contains("bt=0"),
+            None => true, // unplugged: it can't tell
+        };
+        if last != Some(on) {
+            last = Some(on);
+            if events.send(Event::PhoneBluetooth(on)).is_err() {
+                return;
+            }
+        }
+        if phone.is_none() {
+            return;
+        }
+        std::thread::sleep(Duration::from_secs(2));
+    }
+}
+
+/// The steps in the setup window. The one a progress message names is under way;
+/// those before it are done.
+const INSTALL: i32 = 1;
+const PLUG_IN: i32 = 2;
+const ALLOW: i32 = 3;
+const FINISH: i32 = 4;
+/// [ALLOW] once more, for the app's own key: by now it's sure to be installed.
+const ALLOW_APP: i32 = 5;
+/// [ALLOW] once more, for this computer.
+const ALLOW_AGAIN: i32 = 6;
+
+fn progress(events: &Sender<Event>, step: i32, text: &str) {
+    crate::log!("usb", "{text}");
+    let _ = events.send(Event::UsbProgress(step, text.to_string()));
+}
+
+/// Waits for a phone that lets this computer in, saying what it's waiting for.
+/// adb needs a moment to see a phone, and you need one to find the cable, turn
+/// on USB debugging or tap Allow.
+fn wait_for_phone(events: &Sender<Event>, adb: &std::path::Path) -> Result<Phone> {
+    let start = Instant::now();
+    let mut said = String::new();
+    let mut rule_installed = false;
+    loop {
+        let mut phones = usb_devices(&run(adb, &["devices", "-l"]));
+        if cfg!(target_os = "linux") && !rule_installed && phones.iter().any(|p| p.state == NO_PERMISSIONS) {
+            progress(events, PLUG_IN, "Linux needs your password once to let Bridge use phones over USB…");
+            allow_usb()?;
+            rule_installed = true;
+            said.clear();
+            phones = wait_for_access(adb);
+        }
+        if phones.len() > 1 {
+            bail!("More than one phone is plugged in. Leave just the one to set up.");
+        }
+        let (step, text) = match phones.first().map(|p| p.state.as_str()) {
+            Some("device") => return Ok(phones.remove(0)),
+            Some("unauthorized" | "authorizing") => (ALLOW, "On the phone: tick “Always allow”, then tap Allow…"),
+            // Just plugged in, or it's asleep. It usually sorts itself out.
+            Some("offline") => (PLUG_IN, "Unlock the phone…"),
+            Some(NO_PERMISSIONS) => bail!("This computer still won't let Bridge use the phone over USB. Unplug it, plug it back in, and try again."),
+            Some(other) => bail!("The phone is {other}; unlock it and check USB debugging is on."),
+            None => (PLUG_IN, "Plug the phone in, with USB debugging on…"),
+        };
+        if said != text {
+            progress(events, step, text);
+            said = text.into();
+        }
+        if start.elapsed() > Duration::from_secs(180) {
+            match phones.first() {
+                None => bail!("No phone found on USB. Plug it in, unlock it, and turn on USB debugging."),
+                Some(p) if p.state == "offline" => bail!("The phone doesn't answer. Unplug it, plug it back in, and unlock it."),
+                Some(_) => bail!("The phone still doesn't let this computer in. Unplug it, plug it back in, and tap Allow when it asks."),
+            }
+        }
+        std::thread::sleep(Duration::from_secs(1));
+    }
+}
+
+/// The phone whose adbd is on the network right now, for the app's own key. It
+/// never stays that way: see [back_to_usb] and [close_network].
+static ON_NETWORK: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+
+/// Takes the phone's adbd off the network again.
+fn back_to_usb(adb: &std::path::Path, serial: &str) {
+    let out = run(adb, &["-s", serial, "usb"]);
+    if out.contains("USB mode") {
+        *ON_NETWORK.lock().unwrap() = None;
+    } else {
+        crate::log!("usb", "adb usb: {}", out.trim());
+    }
+}
+
+/// Bridge is quitting, perhaps in the middle of a setup.
+pub fn close_network() {
+    let serial = ON_NETWORK.lock().unwrap().clone();
+    if let (Some(serial), Ok(adb)) = (serial, adb()) {
+        // The phone may be away for a moment, its adbd restarting.
+        for _ in 0..8 {
+            back_to_usb(&adb, &serial);
+            if ON_NETWORK.lock().unwrap().is_none() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(700));
+        }
+    }
+}
+
+/// Waits until the phone is back after its adbd restarted. If it was allowed
+/// without "Always allow", Android now asks about this computer again, and until
+/// that's answered nothing we send arrives. True if it had to ask.
+fn let_back_in(events: &Sender<Event>, adb: &std::path::Path, serial: &str) -> Result<bool> {
+    std::thread::sleep(Duration::from_millis(2500)); // not the connection from before
+    let mut asked = false;
+    for _ in 0..110 {
+        let state = usb_devices(&run(adb, &["devices", "-l"])).into_iter().find(|p| p.serial == serial).map(|p| p.state);
+        match state.as_deref() {
+            Some("device") => return Ok(asked),
+            Some("unauthorized") if !asked => {
+                asked = true;
+                progress(events, ALLOW_AGAIN, "It was allowed only once. Tick “Always allow”, then tap Allow again…");
+            }
+            _ => {}
+        }
+        std::thread::sleep(Duration::from_secs(1));
+    }
+    if asked {
+        bail!("The phone still asks about this computer. Try again: tick “Always allow”, then tap Allow.");
+    }
+    bail!("The phone went away. Check the cable and try again.");
+}
+
+/// The pairing, and what didn't quite work, if anything.
+fn flow(events: &Sender<Event>) -> Result<(Credentials, String)> {
     let adb = adb()?;
-    progress(events, "Looking for your phone on USB…");
+    progress(events, PLUG_IN, "Looking for your phone on USB…");
     let probe = run(&adb, &["start-server"]);
     if probe.contains("not recognized") || probe.starts_with("adb: ") {
         if cfg!(windows) {
@@ -165,28 +323,19 @@ fn flow(events: &Sender<Event>) -> Result<Credentials> {
         }
         bail!("adb isn't available. Keep the adb file that came with Bridge next to it.");
     }
-    let mut phones = usb_devices(&run(&adb, &["devices", "-l"]));
-    if cfg!(target_os = "linux") && phones.iter().any(|p| p.state == NO_PERMISSIONS) {
-        progress(events, "Linux needs your password once to let Bridge use phones over USB…");
-        allow_usb()?;
-        progress(events, "Looking for your phone on USB…");
-        phones = wait_for_access(&adb);
-    }
-    let phone = match phones.len() {
-        0 => bail!("No phone found on USB. Plug it in, unlock it, and turn on USB debugging."),
-        1 => &phones[0],
-        _ => bail!("More than one phone is plugged in. Leave just the one to set up."),
-    };
-    match phone.state.as_str() {
-        "device" => {}
-        NO_PERMISSIONS => bail!("This computer still won't let Bridge use the phone over USB. Unplug it, plug it back in, and run Set up over USB again."),
-        "unauthorized" => bail!("The phone is waiting for you: accept \"Allow USB debugging?\" on it (tick Always allow), then run Set up over USB again."),
-        other => bail!("The phone is {other}; unlock it and check USB debugging is on."),
-    }
+    let phone = wait_for_phone(events, &adb)?;
     let serial = phone.serial.as_str();
     crate::log!("usb", "setting up {} ({serial})", phone.name);
 
-    progress(events, "Starting Bridge on your phone…");
+    // A setup that broke off halfway may have left it open.
+    let port = run(&adb, &["-s", serial, "shell", "getprop", "service.adb.tcp.port"]);
+    if port.trim().parse::<i32>().is_ok_and(|p| p > 0) {
+        crate::log!("usb", "USB debugging was still open on the network; closing it");
+        back_to_usb(&adb, serial);
+        let_back_in(events, &adb, serial)?;
+    }
+
+    progress(events, INSTALL, "Starting Bridge on your phone…");
     // The phone only obeys START (and later NEARBY, AUTHORIZE) once the shell
     // has armed it through its shell-only provider.
     run(&adb, &["-s", serial, "shell", "content", "call", "--uri", "content://com.bonevane.bridge.ticket", "--method", "arm"]);
@@ -195,7 +344,7 @@ fn flow(events: &Sender<Event>) -> Result<Credentials> {
         bail!("The Bridge app isn't installed on the phone yet.");
     }
 
-    progress(events, "Waiting for the phone's ticket…");
+    progress(events, FINISH, "Waiting for the phone's ticket…");
     let mut creds: Option<Credentials> = None;
     for _ in 0..25 {
         let q = run(&adb, &["-s", serial, "shell", "content", "query", "--uri", TICKET_URI]);
@@ -220,34 +369,61 @@ fn flow(events: &Sender<Event>) -> Result<Credentials> {
     if !grant.trim().is_empty() {
         crate::log!("usb", "pm grant: {}", grant.trim());
     }
-    // Xiaomi (MIUI/HyperOS) refuses this unless a second switch is on (see the Mac).
+    // Xiaomi, Oppo and others refuse this unless a second switch is on (see the Mac).
     if grant.contains("GRANT_RUNTIME_PERMISSIONS") {
-        return Err(anyhow!("This phone blocks the last setup step. In Developer options, turn on \"USB debugging (Security settings)\" (Xiaomi asks for a SIM and a Mi account), then Set up over USB again."));
+        return Err(anyhow!(blocked_grant(&run(&adb, &["-s", serial, "shell", "getprop", "ro.product.brand"]))));
     }
 
     // Get adbd to trust the phone app's own ADB key (see the Mac for why):
     // TCP for a moment over the cable, the app connects to itself, the
     // "Allow USB debugging?" dialog appears for its key, then back to USB-only.
     let key_known = run(&adb, &["-s", serial, "shell", "content", "query", "--uri", TICKET_URI]).contains("keyOk=1");
+    let mut warning = String::new();
     if !key_known {
-        progress(events, "On the phone: tap \"Always allow\" for USB debugging…");
+        progress(events, ALLOW_APP, "Once more, for the Bridge app itself: tick “Always allow”, then tap Allow…");
+        *ON_NETWORK.lock().unwrap() = Some(serial.to_string());
         run(&adb, &["-s", serial, "tcpip", "5555"]);
-        std::thread::sleep(Duration::from_millis(2500)); // adbd restarts
+        // adbd restarts
+        if let_back_in(events, &adb, serial)? {
+            progress(events, ALLOW_APP, "Now for the Bridge app itself: tick “Always allow”, then tap Allow…");
+        }
         run(&adb, &["-s", serial, "shell", "am", "start", "-n", ACTIVITY, "-a", "com.bonevane.bridge.AUTHORIZE"]);
         let mut accepted = false;
+        let mut refused = false;
+        let mut again = false;
         for _ in 0..60 {
             std::thread::sleep(Duration::from_secs(2));
-            if run(&adb, &["-s", serial, "shell", "content", "query", "--uri", TICKET_URI]).contains("keyOk=1") {
+            let q = run(&adb, &["-s", serial, "shell", "content", "query", "--uri", TICKET_URI]);
+            if q.contains("keyOk=1") {
                 accepted = true;
                 break;
             }
+            // The phone knows how its own question went (0.4.1 and later).
+            match extract("keyAsk", &q).as_deref() {
+                Some("again") if !again => {
+                    again = true;
+                    progress(events, ALLOW_APP, "It was allowed only once. Again, and tick “Always allow” first…");
+                }
+                Some("once") => {
+                    warning = "“Always allow” wasn't ticked, so mirroring stops working after the phone restarts. Set up again to fix it.".into();
+                    break;
+                }
+                Some("refused") => {
+                    refused = true;
+                    break;
+                }
+                _ => {}
+            }
         }
-        run(&adb, &["-s", serial, "usb"]);
-        std::thread::sleep(Duration::from_millis(2500));
-        if !accepted {
-            bail!("The phone didn't accept the key. Run Set up over USB again and tap \"Always allow\" when the phone asks.");
+        back_to_usb(&adb, serial);
+        let_back_in(events, &adb, serial)?;
+        if refused {
+            bail!("It wasn't allowed on the phone. Try again, and tap Allow when the phone asks.");
         }
-        crate::log!("usb", "the phone trusts its own key now; later restarts of the helper will work");
+        if !accepted && warning.is_empty() {
+            bail!("The phone didn't accept the key. Try again: tick “Always allow”, then tap Allow when the phone asks.");
+        }
+        crate::log!("usb", "{}", if accepted { "the phone trusts its own key now; later restarts of the helper will work" } else { warning.as_str() });
     }
 
     // Start the helper over the cable so the first Mirror works right away.
@@ -255,7 +431,7 @@ fn flow(events: &Sender<Event>) -> Result<Credentials> {
     // (or an older pairing) holds the port and knows the wrong secret, and
     // the new one couldn't bind next to it. ([.] so pkill's own shell, whose
     // command line contains the pattern, doesn't match itself.)
-    progress(events, "Starting the phone's helper over USB…");
+    progress(events, FINISH, "Starting the phone's helper over USB…");
     run(&adb, &["-s", serial, "shell", "pkill -f 'bridge[.]Daemon'; sleep 0.5"]);
     let spawn = format!(
         "apk=$(pm path {PACKAGE} | head -1 | cut -d: -f2); \
@@ -282,10 +458,11 @@ fn flow(events: &Sender<Event>) -> Result<Credentials> {
     } else {
         let tail = run(&adb, &["-s", serial, "shell", "tail -n 3 /data/local/tmp/bridge-daemon.out"]);
         crate::log!("usb", "the helper didn't come up; its log ends with: {}", tail.trim());
+        warning = "Notifications and the clipboard will work, but mirroring isn't ready: its helper didn't start on the phone. Unplug, plug back in and set up again.".into();
     }
     // Setup switched the phone's tunnel on to mint the ticket; back to Nearby.
     run(&adb, &["-s", serial, "shell", "am", "start", "-n", ACTIVITY, "-a", "com.bonevane.bridge.NEARBY"]);
-    Ok(creds)
+    Ok((creds, warning))
 }
 
 #[cfg(test)]
@@ -316,5 +493,7 @@ mod tests {
         assert_eq!(extract("ticket", row).as_deref(), Some("endpointabc"));
         assert_eq!(extract("secret", row).as_deref(), Some("0123"));
         assert_eq!(extract("keyOk", row).as_deref(), Some("1"));
+        assert_eq!(extract("keyAsk", row), None); // a phone app before 0.4.1
+        assert_eq!(extract("keyAsk", "Row: 0 daemon=0, keyAsk=again\n").as_deref(), Some("again"));
     }
 }

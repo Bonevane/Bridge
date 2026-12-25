@@ -54,6 +54,33 @@ pub fn show(app: &str, title: &str, body: &str) {
     }
 }
 
+/// The last download's toast, kept so its button goes on working.
+static SAVED: Mutex<Option<ToastNotification>> = Mutex::new(None);
+
+/// Files from the phone arrived; clicking it opens the folder they're in.
+pub fn show_saved(what: &str, folder: &std::path::Path, events: Sender<Event>) {
+    let xml = format!(
+        r#"<toast><visual><binding template="ToastGeneric"><text>Bridge</text><text>{}</text></binding></visual><actions><action content="Show in folder" arguments="show" activationType="foreground"/></actions><audio silent="true"/></toast>"#,
+        escape(what)
+    );
+    let folder = folder.to_path_buf();
+    let shown = (|| -> windows::core::Result<()> {
+        let doc = XmlDocument::new()?;
+        doc.LoadXml(&HSTRING::from(xml))?;
+        let toast = ToastNotification::CreateToastNotification(&doc)?;
+        toast.Activated(&TypedEventHandler::new(move |_: &Option<ToastNotification>, _: &Option<windows::core::IInspectable>| {
+            let _ = events.send(Event::ShowFolder(folder.clone()));
+            Ok(())
+        }))?;
+        ToastNotificationManager::CreateToastNotifierWithId(&HSTRING::from(APP_ID))?.Show(&toast)?;
+        *SAVED.lock().unwrap() = Some(toast);
+        Ok(())
+    })();
+    if let Err(e) = shown {
+        crate::log!("notify", "toast failed: {e}");
+    }
+}
+
 /// One phone notification. With `id`, the same id replaces the toast (a chat's
 /// next message), "reply" puts a text box on it when the app supports replies,
 /// and swiping it away dismisses it on the phone.

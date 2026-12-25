@@ -13,6 +13,13 @@ fn main() {
     // rc.exe, which the CI runner has; skipped elsewhere.
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows") {
         println!("cargo:rerun-if-changed=assets/icon.ico");
+        // Windows' N editions have no Media Foundation, and a program that needs
+        // it from the start doesn't open there at all. So: only when it's used
+        // (video.rs looks whether it's there first).
+        if std::env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc") {
+            println!("cargo:rustc-link-arg-bins=/DELAYLOAD:mfplat.dll");
+            println!("cargo:rustc-link-arg-bins=delayimp.lib");
+        }
         // Name, publisher and description in the exe's properties. An
         // unsigned exe with none of these is one more thing antivirus
         // heuristics hold against it. Version numbers come from Cargo.toml.

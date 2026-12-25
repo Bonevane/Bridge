@@ -155,6 +155,12 @@ export global SettingsState {
     in-out property <bool> usb-busy: false;
     in-out property <bool> usb-failed: false;
     in-out property <bool> usb-done: false;
+    in-out property <int> usb-step: 0;          // how far it is: the constants in usb.rs, 0 before it starts
+    in-out property <string> usb-note: "";      // done, but: what doesn't work yet
+    in-out property <bool> phone-ready: false;  // the setup window's first part, on the phone, is over
+    in-out property <bool> by-ticket: false;    // paired without the cable
+    in-out property <bool> link-fine: false;    // Bluetooth is linked, or isn't wanted
+    in-out property <string> link-note: "";
     /// Whether there's a tray icon to live in.
     in-out property <bool> tray: true;
 
@@ -194,8 +200,12 @@ export global SettingsState {
     callback paste-ticket();
     callback open-setup();
     callback set-up-over-usb();
+    callback setup-back();      // to the part on the phone
+    callback ask-again();       // Android's question, after a Cancel
     callback unpair();
     callback open-log();
+    callback report-problem();
+    in-out property <bool> phone-has-13: false;   // Android 13 or newer, as far as we know
 }
 
 // The phone window's three lists.

@@ -57,8 +57,15 @@ pub enum Event {
     /// From the tunnel thread: which Connect attempt, and START's reply or why it failed.
     Connected(u32, Result<String, String>),
     /// Set up over USB (usb.rs): a step started, then the outcome.
-    UsbProgress(String),
-    UsbDone(Result<crate::store::Credentials, String>),
+    UsbProgress(i32, String),
+    /// The pairing, and what didn't quite work (empty if everything did).
+    UsbDone(Result<(crate::store::Credentials, String), String>),
+    /// How "Report a problem" went.
+    ReportSent(crate::report::Outcome),
+    /// After setup, while it's still plugged in: whether the phone's Bluetooth is on.
+    PhoneBluetooth(bool),
+    /// "Show" on the notification about a download.
+    ShowFolder(std::path::PathBuf),
     /// Phone files (files.rs): a folder listing, transfer progress, and the outcome.
     FilesListed(Result<(String, Vec<crate::files::Entry>), String>),
     /// A whole-phone search: where it started, and what matched.

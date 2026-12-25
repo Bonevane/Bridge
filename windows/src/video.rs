@@ -62,8 +62,18 @@ pub fn can_h265() -> bool {
     *CAN.get_or_init(|| Decoder::new(true).is_ok())
 }
 
+/// Windows' N editions come without Media Foundation. Bridge loads it only when
+/// it's needed (build.rs), so it starts there too and can say what's missing.
+fn has_media_foundation() -> bool {
+    static HAS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *HAS.get_or_init(|| unsafe { windows::Win32::System::LibraryLoader::LoadLibraryW(windows::core::w!("mfplat.dll")) }.is_ok())
+}
+
 impl Decoder {
     pub fn new(h265: bool) -> Result<Decoder> {
+        if !has_media_foundation() {
+            bail!("this Windows comes without video. Add the Media Feature Pack: Settings, System, Optional features");
+        }
         unsafe {
             let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
             MFStartup(MF_VERSION, MFSTARTUP_FULL)?;

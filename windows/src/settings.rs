@@ -50,7 +50,7 @@ impl Default for Settings {
             keep_ready: true,
             keep_ready_changed_at: 0,
             max_size: 1280,
-            bitrate_mbps: 2, // H.264 here, which needs more than the Mac's H.265
+            bitrate_mbps: 1, // H.264 here, which needs more than the Mac's H.265 (0.6)
             turn_screen_off: false,
             mute_phone: false,
             sync_dismiss: true,
@@ -180,6 +180,23 @@ fn apply_launch_at_login(on: bool) {
         }
     }
     *applied = Some(on);
+}
+
+/// Bridge was moved to another folder: login should start the one that's
+/// running. Only if there is an entry, and only when it's wrong.
+#[cfg(windows)]
+pub fn move_launch_at_login() {
+    use windows::core::{w, HSTRING};
+    use windows::Win32::System::Registry::{RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_SZ};
+    let Ok(exe) = std::env::current_exe() else { return };
+    let mut now = [0u16; 1024];
+    let mut size = (now.len() * 2) as u32;
+    let key = HSTRING::from(r"Software\Microsoft\Windows\CurrentVersion\Run");
+    let found = unsafe { RegGetValueW(HKEY_CURRENT_USER, &key, w!("Bridge"), RRF_RT_REG_SZ, None, Some(now.as_mut_ptr() as *mut _), Some(&mut size)) }.is_ok();
+    let now = String::from_utf16_lossy(&now[..(size as usize / 2).min(now.len())]);
+    if found && !now.to_lowercase().contains(&format!("\"{}\"", exe.display()).to_lowercase()) {
+        apply_launch_at_login(true);
+    }
 }
 
 #[cfg(test)]

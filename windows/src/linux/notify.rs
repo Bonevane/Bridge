@@ -80,6 +80,13 @@ fn listen(proxy: &Proxy<'static>) -> zbus::Result<()> {
         for message in invoked {
             // Every app's clicks arrive here, so the id has to be one of ours.
             let Ok((server_id, action)) = message.body().deserialize::<(u32, String)>() else { continue };
+            if action == "show" || action == "default" {
+                let folder = SAVED.lock().unwrap().as_ref().filter(|(id, _)| *id == server_id).map(|(_, f)| f.clone());
+                if let Some(folder) = folder {
+                    send(Event::ShowFolder(folder));
+                }
+                continue;
+            }
             if action == "open" {
                 if let Some(id) = phone_id(server_id) {
                     send(Event::ToastOpen(id));
@@ -133,7 +140,28 @@ fn escape(s: &str) -> String {
     s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;")
 }
 
+/// The last download's notification: the desktop's id for it, and its folder.
+static SAVED: Mutex<Option<(u32, std::path::PathBuf)>> = Mutex::new(None);
+
+/// Files from the phone arrived; its button opens the folder they're in.
+pub fn show_saved(what: &str, folder: &std::path::Path, events: Sender<Event>) {
+    *EVENTS.lock().unwrap() = Some(events);
+    let sent = notify("Bridge", what, "", "bridge", 0, false, &["default", "Show", "show", "Show in folder"]);
+    *SAVED.lock().unwrap() = sent.map(|id| (id, folder.to_path_buf()));
+}
+
 fn deliver(app: &str, summary: &str, body: &str, icon: &str, replaces: u32, reply: bool, copy: bool, open: bool) -> Option<u32> {
+    let mut actions: Vec<&str> = Vec::new();
+    if copy {
+        actions.extend(["copy", "Copy code"]);
+    }
+    if open {
+        actions.extend(["open", "Open on phone"]);
+    }
+    notify(app, summary, body, icon, replaces, reply, &actions)
+}
+
+fn notify(app: &str, summary: &str, body: &str, icon: &str, replaces: u32, reply: bool, more: &[&str]) -> Option<u32> {
     let bus = bus()?;
     let mut hints: HashMap<&str, Value> = HashMap::new();
     hints.insert("desktop-entry", Value::from("bridge"));
@@ -142,12 +170,7 @@ fn deliver(app: &str, summary: &str, body: &str, icon: &str, replaces: u32, repl
         hints.insert("x-kde-reply-placeholder-text", Value::from("Reply"));
         actions.extend(["inline-reply", "Reply"]);
     }
-    if copy {
-        actions.extend(["copy", "Copy code"]);
-    }
-    if open {
-        actions.extend(["open", "Open on phone"]);
-    }
+    actions.extend(more);
     let timeout = -1i32; // the desktop's own default
     let sent = bus.proxy.call("Notify", &(app, replaces, icon, summary, escape(body), actions, hints, timeout));
     sent.map_err(|e| crate::log!("notify", "notification failed: {e}")).ok()

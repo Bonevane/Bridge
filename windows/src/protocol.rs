@@ -198,7 +198,12 @@ impl Handshake {
         let words: Vec<&str> = auth_text.split(' ').collect();
         match (words.first().copied(), words.get(1).copied()) {
             (Some("challenge"), Some(their_nonce)) => {
-                let ours = nonce();
+                // The phone says it again when our answer is late. The same answer
+                // then: a new nonce would spoil the "ok" that may be on its way.
+                let ours = match (&self.nonces, &self.our_nonce) {
+                    (Some((theirs, ours)), Some(_)) if theirs == their_nonce => ours.clone(),
+                    _ => nonce(),
+                };
                 let reply = format!("auth {} {}", hmac_hex(&self.secret, their_nonce), ours);
                 self.nonces = Some((their_nonce.to_string(), ours.clone()));
                 self.our_nonce = Some(ours);

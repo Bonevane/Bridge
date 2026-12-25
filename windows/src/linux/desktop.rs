@@ -31,6 +31,17 @@ pub fn install_launcher(exe: &Path) {
     }
 }
 
+/// Bridge was moved to another folder: login should start the one that's
+/// running. Only if there is an entry, so one you removed yourself stays gone.
+pub fn move_launch_at_login(exe: &Path) {
+    let config = std::env::var_os("XDG_CONFIG_HOME").map(PathBuf::from).unwrap_or_else(|| home().join(".config"));
+    let file = config.join("autostart/bridge.desktop");
+    let runs = format!("Exec=\"{}\"", exe.display());
+    if std::fs::read_to_string(&file).is_ok_and(|now| !now.lines().any(|l| l.starts_with(&runs))) {
+        set_launch_at_login(exe, true);
+    }
+}
+
 pub fn set_launch_at_login(exe: &Path, on: bool) {
     let config = std::env::var_os("XDG_CONFIG_HOME").map(PathBuf::from).unwrap_or_else(|| home().join(".config"));
     let dir = config.join("autostart");

@@ -1,5 +1,5 @@
 // Settings (four tabs, like the Mac's) and the first setup.
-import { ScrollView } from "std-widgets.slint";
+import { ScrollView, TextEdit } from "std-widgets.slint";
 import { Theme, Icon, Label, Muted, Card, PillButton, Row, SwitchRow, Dropdown, Segmented, LinearProgress, BusyBar, Spinner } from "theme.slint";
 import { AppState, SettingsState, UpdateButton, HealthItem } from "state.slint";
 import { MadeBy } from "panel.slint";
@@ -64,7 +64,10 @@ component GeneralTab inherits VerticalLayout {
         }
         SwitchRow { title: "Check for updates daily"; detail: "Nothing installs until you click"; checked <=> SettingsState.auto-update; toggled => { SettingsState.auto-update-changed(self.checked); } }
     }
-    Card { Row { first: true; title: "Activity log"; PillButton { text: "Open"; clicked => { SettingsState.open-log(); } } } }
+    Card {
+        Row { first: true; title: "Activity log"; PillButton { text: "Open"; clicked => { SettingsState.open-log(); } } }
+        Row { title: "Report a problem"; PillButton { text: "Report…"; clicked => { SettingsState.report-problem(); } } }
+    }
     MadeBy {}
 }
 
@@ -113,8 +116,9 @@ component MirroringTab inherits VerticalLayout {
     }
     Card {
         SwitchRow { first: true; title: "Turn the phone's screen off"; checked <=> SettingsState.turn-screen-off; toggled => { SettingsState.changed(); } }
-        SwitchRow { title: "Mute the phone"; detail: "Alarms and calls still ring on it"; checked <=> SettingsState.mute-phone; toggled => { SettingsState.changed(); } }
+        SwitchRow { title: SettingsState.phone-has-13 ? "Mute the phone" : "Mute the phone (Android 13+)"; detail: "Alarms and calls still ring on it"; checked <=> SettingsState.mute-phone; toggled => { SettingsState.changed(); } }
     }
+    if !SettingsState.phone-has-13 : Muted { text: "On Android 11 and 12, sound always plays on this computer only."; font-size: 12px; horizontal-alignment: center; }
 }
 
 component SyncTab inherits VerticalLayout {
@@ -126,7 +130,7 @@ component SyncTab inherits VerticalLayout {
     Card { SwitchRow { first: true; title: "Clipboard"; detail: "Over Bluetooth, or while mirroring"; checked <=> SettingsState.sync-clipboard; toggled => { SettingsState.changed(); } } }
     Card {
         Row { first: true; title: "Auth codes"; detail: "From texts, email and Authenticator"; Muted { text: SettingsState.codes-shared; font-size: 13px; vertical-alignment: center; } }
-        Row { title: "Open apps while locked"; detail: "Without the PIN"; Muted { text: SettingsState.apps-while-locked; font-size: 13px; vertical-alignment: center; } }
+        Row { title: SettingsState.phone-has-13 ? "Open apps while locked" : "Open apps while locked (Android 13+)"; detail: "Without the PIN"; Muted { text: SettingsState.apps-while-locked; font-size: 13px; vertical-alignment: center; } }
     }
     Muted { text: "These two are switched on from the phone."; font-size: 12px; horizontal-alignment: center; }
 }
@@ -178,7 +182,9 @@ component Step inherits Rectangle {
     }
 }
 
-// The first setup: over a cable once, or with a ticket copied from the phone.
+// The first setup, in two parts: what happens on the phone (get Bridge, follow
+// it), and once the phone asks for the cable, what happens here. Or with a
+// ticket copied from the phone.
 export component SetupWindow inherits Window {
     title: "Set Up Your Phone";
     icon: @image-url("../assets/icon-256.png");
@@ -188,6 +194,8 @@ export component SetupWindow inherits Window {
     height: content.preferred-height;
     callback finished();
     property <bool> ticket: false;
+    property <bool> phone-first: !SettingsState.usb-done && !SettingsState.usb-busy && !SettingsState.usb-failed && !SettingsState.phone-ready && !root.ticket;
+    property <bool> asking: SettingsState.usb-busy && (SettingsState.usb-step == 3 || SettingsState.usb-step == 6);
     content := VerticalLayout {
         width: 100%;
         alignment: start;
@@ -196,14 +204,36 @@ export component SetupWindow inherits Window {
         spacing: 14px;
         VerticalLayout {
             spacing: 2px;
-            Label { text: SettingsState.usb-done ? "All Set" : "Set Up Your Phone"; font-size: 24px; font-weight: 700; }
-            Muted { text: SettingsState.usb-done ? "Unplug it whenever you like." : root.ticket ? "Without a cable." : "You only need the cable this once."; font-size: 13.5px; }
+            Label { text: root.phone-first ? "Start on Your Phone" : !SettingsState.usb-done ? (root.ticket ? "Use a Ticket" : "Connect It to This Computer") : SettingsState.link-fine && SettingsState.usb-note == "" ? "All Set" : "Almost There"; font-size: 24px; font-weight: 700; }
+            Muted { text: SettingsState.usb-done ? (SettingsState.by-ticket ? "Paired with a ticket." : "Unplug it whenever you like.") : root.phone-first ? "This computer's turn comes after." : root.ticket ? "Without a cable." : "You only need the cable this once."; font-size: 13.5px; }
         }
-        if !root.ticket || SettingsState.usb-done : VerticalLayout {
-            Step { number: 1; done: SettingsState.usb-done; title: "Install Bridge on the phone"; link: SettingsState.usb-done ? "" : "Download it from GitHub"; detail: "Installed"; clicked => { AppState.open-link("https://github.com/Bonevane/Bridge/releases/latest"); } }
-            Step { number: 2; done: SettingsState.usb-done; title: "Turn on USB debugging"; detail: "In the phone's Developer options"; }
-            Step { number: 3; done: SettingsState.usb-done; title: "Plug it in and click Set Up"; detail: "The cable is only for this"; }
-            Step { number: 4; done: SettingsState.usb-done; title: "Tap Allow when Android asks"; detail: "Tick “Always allow from this computer” too"; }
+        if root.phone-first : VerticalLayout {
+            Step { number: 1; title: "Install Bridge on it"; link: "Scan this, or get it from GitHub"; clicked => { AppState.open-link("https://github.com/Bonevane/Bridge/releases/latest"); } }
+            HorizontalLayout {
+                padding-left: 40px;
+                padding-top: 4px;
+                padding-bottom: 8px;
+                alignment: start;
+                Rectangle {
+                    width: 124px; height: 124px; border-radius: 10px;
+                    background: white;
+                    Image { source: @image-url("icons/get-bridge-qr.png"); width: 116px; height: 116px; image-rendering: pixelated; accessible-role: image; accessible-label: "QR code for the download page"; }
+                }
+            }
+            Step { number: 2; title: "Open it and follow along"; detail: "Allow what it asks for"; }
+            Step { number: 3; title: "Stop at “Plug in, just this once”"; detail: "Then come back here"; }
+        }
+        if !root.phone-first && (!root.ticket || SettingsState.usb-done) : VerticalLayout {
+            if !(SettingsState.usb-done && SettingsState.by-ticket) : VerticalLayout {
+                Step { number: 1; done: SettingsState.usb-done || SettingsState.usb-step > 2 || SettingsState.usb-step == 1; title: "Plug the phone in"; detail: "If nothing happens, turn on USB debugging on it"; }
+                Step { number: 2; done: SettingsState.usb-done || SettingsState.usb-step == 4 || SettingsState.usb-step == 1; title: "Tap Allow when Android asks"; detail: "Tick “Always allow from this computer” too"; }
+            }
+            Step { number: SettingsState.usb-done && SettingsState.by-ticket ? 1 : 3; done: SettingsState.usb-done && SettingsState.link-fine; title: "Link over Bluetooth"; detail: SettingsState.usb-done ? SettingsState.link-note : "For notifications and the clipboard"; }
+        }
+        if SettingsState.usb-done && SettingsState.usb-note != "" : HorizontalLayout {
+            spacing: 9px;
+            VerticalLayout { alignment: start; Icon { source: @image-url("icons/warning.svg"); tint: Theme.warn; width: 17px; height: 17px; } }
+            Muted { text: SettingsState.usb-note; font-size: 13px; color: Theme.on-surface; horizontal-stretch: 1; }
         }
         if root.ticket && !SettingsState.usb-done : Card {
             VerticalLayout {
@@ -224,15 +254,79 @@ export component SetupWindow inherits Window {
         }
         HorizontalLayout {
             spacing: 8px;
-            if !SettingsState.usb-done : PillButton { text: root.ticket ? "Use the Cable" : "Use a Ticket"; kind: "plain"; enabled: !SettingsState.usb-busy; clicked => { root.ticket = !root.ticket; } }
+            if root.asking : PillButton { text: "Ask Again"; kind: "plain"; clicked => { SettingsState.ask-again(); } }
+            if root.phone-first : PillButton { text: "Use a Ticket"; kind: "plain"; clicked => { root.ticket = true; } }
+            if !root.phone-first && !SettingsState.usb-done && !SettingsState.usb-busy : PillButton { text: "Back"; kind: "plain"; clicked => { root.ticket = false; SettingsState.setup-back(); } }
             Rectangle { horizontal-stretch: 1; }
             if SettingsState.usb-done : PillButton { text: "Done"; kind: "filled"; min-width: 96px; clicked => { root.finished(); } }
             if !SettingsState.usb-done && root.ticket : PillButton { text: "Paste Ticket"; kind: "filled"; clicked => { SettingsState.paste-ticket(); } }
-            if !SettingsState.usb-done && !root.ticket : PillButton {
+            if root.phone-first : PillButton { text: "Continue"; kind: "filled"; min-width: 96px; clicked => { SettingsState.phone-ready = true; SettingsState.set-up-over-usb(); } }
+            if !root.phone-first && !SettingsState.usb-done && !root.ticket : PillButton {
                 text: SettingsState.usb-busy ? "Setting Up…" : SettingsState.usb-failed ? "Try Again" : "Set Up"; kind: "filled"; min-width: 96px;
                 enabled: !SettingsState.usb-busy;
                 clicked => { SettingsState.set-up-over-usb(); }
             }
+        }
+    }
+}
+
+// Tell Bridge's maker what's wrong. Nothing goes anywhere until you click Send.
+export component ReportWindow inherits Window {
+    title: "Report a Problem";
+    icon: @image-url("../assets/icon-256.png");
+    background: Theme.background;
+    default-font-family: Theme.font;
+    width: 440px;
+    height: form.preferred-height;
+    in-out property <string> message;
+    in-out property <string> contact;
+    in-out property <bool> with-log: true;
+    in property <string> facts;
+    in property <string> problem;
+    in-out property <bool> sending;
+    in-out property <bool> sent;
+    in property <bool> kept;           // no way through now; it goes later by itself
+    callback send();
+    callback finished();
+    form := VerticalLayout {
+        width: 100%;
+        alignment: start;
+        padding: 24px;
+        padding-top: 18px;
+        spacing: 12px;
+        Label { text: "Report a Problem"; font-size: 20px; font-weight: 700; }
+        if root.sent : VerticalLayout {
+            spacing: 2px;
+            Label { text: root.kept ? "Saved. Bridge sends it when it can." : "Sent, thank you."; font-size: 14.5px; }
+            if root.contact != "" : Muted { text: "You may get a reply."; font-size: 13px; }
+        }
+        if !root.sent : VerticalLayout {
+            spacing: 12px;
+            Label { text: "What went wrong?"; font-size: 13.5px; }
+            TextEdit { text <=> root.message; height: 130px; wrap: word-wrap; font-size: 13.5px; enabled: !root.sending; }
+            Rectangle {
+                height: 36px; border-radius: 10px; background: Theme.surface-high;
+                border-width: reply.has-focus ? 1.5px : 0px; border-color: Theme.primary;
+                TouchArea { mouse-cursor: MouseCursor.text; clicked => { reply.focus(); } }
+                Rectangle {
+                    x: 12px; width: parent.width - 24px; clip: true;
+                    if reply.text == "" : Text { x: 0; height: parent.height; text: "Email or username, for a reply (optional)"; color: Theme.on-surface-variant; font-family: Theme.font; font-size: 13.5px; vertical-alignment: center; }
+                    reply := TextInput { text <=> root.contact; width: parent.width; height: parent.height; single-line: true; color: Theme.on-surface; font-family: Theme.font; font-size: 13.5px; vertical-alignment: center; }
+                }
+            }
+            Card { SwitchRow { first: true; title: "Include the activity log"; detail: "May contain names of apps, files and devices"; checked <=> root.with-log; } }
+            VerticalLayout {
+                Muted { text: "Also sent"; font-size: 12px; font-weight: 600; }
+                Muted { text: root.facts; font-size: 12px; }
+            }
+            if root.problem != "" : Muted { text: root.problem; font-size: 13px; color: Theme.warn; }
+        }
+        HorizontalLayout {
+            alignment: end;
+            spacing: 8px;
+            if !root.sent : PillButton { text: "Cancel"; kind: "plain"; clicked => { root.finished(); } }
+            if !root.sent : PillButton { text: root.sending ? "Sending…" : "Send"; kind: "filled"; min-width: 96px; enabled: !root.sending && root.message != ""; clicked => { root.send(); } }
+            if root.sent : PillButton { text: "Done"; kind: "filled"; min-width: 96px; clicked => { root.finished(); } }
         }
     }
 }

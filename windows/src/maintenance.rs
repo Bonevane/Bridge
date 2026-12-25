@@ -26,6 +26,7 @@ impl PhoneIssue {
     pub fn short(&self) -> String {
         match self.kind.as_str() {
             "keylost" | "nogrant" => "Permission lost. Plug the phone in once to fix it.".into(),
+            "adbblocked" => "Turn on Wireless debugging on the phone".into(),
             "keyexp" | "keycheck" => self.title.replace("Bridge's permission on the phone", "The phone's permission"),
             "nolistener" => "Notifications stopped. Open Bridge on the phone to fix it.".into(),
             _ => self.title.clone(),
@@ -43,6 +44,8 @@ pub fn phone_issue(code: &str) -> Option<PhoneIssue> {
             "Plug it in once, use Set Up Over USB and tap Always allow on the phone.", true, "usb"),
         "nogrant" => ("The phone can't switch USB debugging".into(),
             "Usually after reinstalling Bridge on it. Plug it in once and use Set Up Over USB.", true, "usb"),
+        "adbblocked" => ("The phone needs Wireless debugging turned on".into(),
+            "Android doesn't let Bridge do it. Turn it on in the phone's Developer options, on Wi-Fi. Bridge turns it off again.", true, ""),
         // -1: probably lapsed already; 0: today; N: in N+1 days.
         "keyexp" => (match arg {
                 Some(d) if d > 0 => format!("Bridge's permission on the phone expires in {} days", d + 1),

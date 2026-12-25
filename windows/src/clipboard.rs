@@ -118,7 +118,7 @@ fn copied_files(c: &mut Clipboard) -> Vec<std::path::PathBuf> {
 /// the file manager. With several files, the first one counts, as on the Mac.
 pub fn has_picture(c: &mut Clipboard) -> bool {
     match copied_files(c).first() {
-        Some(file) => image::ImageFormat::from_path(file).is_ok_and(|f| f.reading_enabled()),
+        Some(file) => image::ImageFormat::from_path(file).is_ok_and(|f| f.reading_enabled()) || by_the_system(file),
         None => c.get_image().is_ok(),
     }
 }
@@ -134,6 +134,64 @@ fn upright(bytes: &[u8]) -> Result<image::DynamicImage> {
     Ok(picture)
 }
 
+/// Formats Bridge can't read itself, but the system may: an iPhone's photos,
+/// most of all. On Windows that takes Microsoft's extensions from the Store,
+/// which many PCs have; on Linux the loaders that the desktop's own picture
+/// viewer uses.
+fn by_the_system(file: &std::path::Path) -> bool {
+    let kind = file.extension().map(|e| e.to_string_lossy().to_ascii_lowercase()).unwrap_or_default();
+    ["heic", "heif", "avif"].contains(&kind.as_str()) || (cfg!(target_os = "linux") && kind == "svg")
+}
+
+#[cfg(windows)]
+fn system_decode(file: &std::path::Path) -> Result<image::DynamicImage> {
+    use windows::core::HSTRING;
+    use windows::Win32::Foundation::GENERIC_READ;
+    use windows::Win32::Graphics::Imaging::{
+        CLSID_WICImagingFactory, GUID_WICPixelFormat32bppRGBA, IWICImagingFactory, WICBitmapDitherTypeNone, WICBitmapPaletteTypeCustom, WICDecodeMetadataCacheOnDemand,
+    };
+    use windows::Win32::System::Com::{CoCreateInstance, CoInitializeEx, CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED};
+    unsafe {
+        let _ = CoInitializeEx(None, COINIT_MULTITHREADED); // already done here is fine, either way
+        let factory: IWICImagingFactory = CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER)?;
+        let decoder = factory
+            .CreateDecoderFromFilename(&HSTRING::from(file.as_os_str()), None, GENERIC_READ, WICDecodeMetadataCacheOnDemand)
+            .map_err(|_| anyhow!("Windows can't open this kind of picture. \"HEIF Image Extensions\" from the Microsoft Store adds it"))?;
+        let rgba = factory.CreateFormatConverter()?;
+        rgba.Initialize(&decoder.GetFrame(0)?, &GUID_WICPixelFormat32bppRGBA, WICBitmapDitherTypeNone, None, 0.0, WICBitmapPaletteTypeCustom)?;
+        let (mut w, mut h) = (0, 0);
+        rgba.GetSize(&mut w, &mut h)?;
+        let mut pixels = vec![0u8; w as usize * h as usize * 4];
+        rgba.CopyPixels(std::ptr::null(), w * 4, &mut pixels)?;
+        Ok(image::DynamicImage::ImageRgba8(image::RgbaImage::from_raw(w, h, pixels).context("the picture is damaged")?))
+    }
+}
+
+/// The programs that make the previews in the desktop's file manager.
+#[cfg(target_os = "linux")]
+fn system_decode(file: &std::path::Path) -> Result<image::DynamicImage> {
+    let out = crate::store::data_dir().join("copied-picture.png");
+    let (from, to) = (file.as_os_str(), out.as_os_str());
+    let tries: [(&str, Vec<&std::ffi::OsStr>); 4] = [
+        ("gdk-pixbuf-thumbnailer", vec!["-s".as_ref(), "2560".as_ref(), from, to]),
+        ("heif-convert", vec![from, to]),
+        ("rsvg-convert", vec!["-w".as_ref(), "1600".as_ref(), "--keep-aspect-ratio".as_ref(), "-o".as_ref(), to, from]),
+        ("magick", vec![from, to]),
+    ];
+    for (program, args) in tries {
+        let _ = std::fs::remove_file(&out);
+        let ran = std::process::Command::new(program).args(args).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).status();
+        if ran.is_ok_and(|s| s.success()) {
+            if let Ok(png) = std::fs::read(&out) {
+                let _ = std::fs::remove_file(&out);
+                return upright(&png);
+            }
+        }
+    }
+    let _ = std::fs::remove_file(&out);
+    bail!("this computer can't open that kind of picture")
+}
+
 /// A picture from the phone → pixels.
 pub fn decode_picture(bytes: &[u8]) -> Result<Picture> {
     let rgba = upright(bytes)?.into_rgba8();
@@ -145,7 +203,8 @@ pub fn decode_picture(bytes: &[u8]) -> Result<Picture> {
 fn copied_image() -> Result<image::DynamicImage> {
     let mut clipboard = Clipboard::new()?;
     if let Some(file) = copied_files(&mut clipboard).first() {
-        return upright(&std::fs::read(file)?);
+        let file = file.clone();
+        return upright(&std::fs::read(&file)?).or_else(|e| if by_the_system(&file) { system_decode(&file) } else { Err(e) });
     }
     let copied = clipboard.get_image().map_err(|_| anyhow!("there's no picture on the clipboard"))?;
     let (w, h) = (copied.width as u32, copied.height as u32);

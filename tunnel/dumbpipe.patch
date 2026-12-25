@@ -10,7 +10,7 @@ index b53e129..2cf16e8 100644
 +[patch.crates-io]
 +iroh = { path = "../iroh" }
 diff --git a/src/main.rs b/src/main.rs
-index 097b12d..32a96cb 100644
+index 097b12d..39390da 100644
 --- a/src/main.rs
 +++ b/src/main.rs
 @@ -25,7 +25,10 @@ use {
@@ -57,6 +57,30 @@ index 097b12d..32a96cb 100644
      Ok(endpoint)
  }
  
+@@ -612,8 +624,10 @@ async fn listen_tcp(args: ListenTcpArgs) -> Result<()> {
+         let Some(incoming) = incoming else {
+             break;
+         };
++        // Bridge: one that can't be accepted (a stray packet from a relay is enough)
++        // is no reason to stop listening.
+         let Ok(connecting) = incoming.accept() else {
+-            break;
++            continue;
+         };
+         let addrs = addrs.clone();
+         let handshake = !args.common.is_custom_alpn();
+@@ -722,8 +736,10 @@ async fn listen_unix(args: ListenUnixArgs) -> Result<()> {
+         let Some(incoming) = incoming else {
+             break;
+         };
++        // Bridge: one that can't be accepted (a stray packet from a relay is enough)
++        // is no reason to stop listening.
+         let Ok(connecting) = incoming.accept() else {
+-            break;
++            continue;
+         };
+         let socket_path = socket_path.clone();
+         let handshake = !args.common.is_custom_alpn();
 diff --git a/src/relays.rs b/src/relays.rs
 new file mode 100644
 index 0000000..2511e7f

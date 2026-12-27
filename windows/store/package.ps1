@@ -34,6 +34,10 @@ function Run($exe) { & "$bin\$exe" @args | Out-Host; if ($LASTEXITCODE) { throw 
 # The index that lets Windows pick the right size of each picture.
 $config = Join-Path ([IO.Path]::GetTempPath()) "bridge-pri.xml"
 Run makepri.exe createconfig /cf $config /dq en-US /o
+# By itself it would put the large pictures in a separate package.
+[xml]$c = Get-Content $config
+$c.resources.packaging | ForEach-Object { [void]$_.ParentNode.RemoveChild($_) }
+$c.Save($config)
 Run makepri.exe new /pr $layout /cf $config /mn "$layout/AppxManifest.xml" /of "$layout/resources.pri" /o
 Run makeappx.exe pack /d $layout /p $Out /o
 Write-Host "Bridge $version for the Store: $Out"

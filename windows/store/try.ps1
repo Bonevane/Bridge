@@ -41,7 +41,7 @@ Remove-Item "$old\Bridge.log" -ErrorAction SilentlyContinue
 $cert = New-SelfSignedCertificate -Type Custom -Subject $id.publisher -KeyUsage DigitalSignature -CertStoreLocation Cert:\CurrentUser\My `
   -TextExtension "2.5.29.37={text}1.3.6.1.5.5.7.3.3", "2.5.29.19={text}"
 $signed = Join-Path $env:RUNNER_TEMP "try.msix"; Copy-Item $Package $signed
-Export-Certificate $cert -FilePath "$env:RUNNER_TEMP\try.cer" | Out-Null
+Export-Certificate -Cert $cert -FilePath "$env:RUNNER_TEMP\try.cer" | Out-Null
 Import-Certificate "$env:RUNNER_TEMP\try.cer" -CertStoreLocation Cert:\LocalMachine\TrustedPeople | Out-Null
 $signtool = (Get-ChildItem "${env:ProgramFiles(x86)}\Windows Kits\10\bin\10.*\x64\signtool.exe" | Select-Object -Last 1).FullName
 & $signtool sign /fd SHA256 /sha1 $cert.Thumbprint $signed | Out-Host

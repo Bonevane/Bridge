@@ -189,6 +189,10 @@ impl App {
         if let Some(tab) = tab {
             self.settings_window.global::<SettingsState>().set_tab(tab);
         }
+        #[cfg(windows)]
+        if crate::packaged::is() {
+            self.settings.launch_at_login = crate::packaged::launch_at_login(); // it can change in Windows' Settings
+        }
         self.refresh();
         show(&self.settings_window);
     }

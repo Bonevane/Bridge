@@ -82,6 +82,17 @@ fn path() -> PathBuf {
 
 impl Settings {
     pub fn load() -> Settings {
+        #[allow(unused_mut)]
+        let mut s = Settings::read();
+        // From the Store, Windows keeps this one.
+        #[cfg(windows)]
+        if crate::packaged::is() {
+            s.launch_at_login = crate::packaged::launch_at_login();
+        }
+        s
+    }
+
+    fn read() -> Settings {
         let Ok(text) = std::fs::read_to_string(path()) else { return Settings::default() };
         let mut s = Settings::default();
         // A tiny hand parser: `"key": value,` lines. Enough for flat bools/ints,
@@ -135,7 +146,11 @@ impl Settings {
             quote(&self.download_dir), quote(&self.mirror_place)
         );
         let _ = std::fs::write(path(), text);
-        apply_launch_at_login(self.launch_at_login);
+        // From the Store, only the switch itself changes it (main.rs): it can
+        // be switched off in Windows too, and saving mustn't undo that.
+        if !crate::packaged::is() {
+            apply_launch_at_login(self.launch_at_login);
+        }
     }
 }
 
@@ -186,6 +201,9 @@ fn apply_launch_at_login(on: bool) {
 /// running. Only if there is an entry, and only when it's wrong.
 #[cfg(windows)]
 pub fn move_launch_at_login() {
+    if crate::packaged::is() {
+        return; // the startup task always knows where it is
+    }
     use windows::core::{w, HSTRING};
     use windows::Win32::System::Registry::{RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_SZ};
     let Ok(exe) = std::env::current_exe() else { return };

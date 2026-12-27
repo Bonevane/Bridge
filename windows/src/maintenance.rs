@@ -106,6 +106,7 @@ impl App {
     /// From the 5-second tick: a check once a day, if allowed.
     pub fn maybe_check_updates(&mut self) {
         let now = chrono::Utc::now().timestamp_millis();
+        if crate::packaged::is() { return; } // the Store does it
         if !self.settings.update_checks || now < self.settings.update_retry_after { return; }
         if now - self.settings.update_checked_at < 24 * 3_600_000 { return; }
         if self.started_at.elapsed() < Duration::from_secs(30) { return; }   // let startup settle first
@@ -169,9 +170,10 @@ impl App {
     // MARK: - Buttons
 
     /// The Updates card's buttons ("download", "pause", "cancel", "install",
-    /// "check", "github").
+    /// "check", "github", "store").
     pub fn update_action(&mut self, action: &str) {
         match action {
+            "store" => crate::open_on_desktop("ms-windows-store://downloadsandupdates"),
             "check" => self.check_updates(true),
             "download" => {
                 if let Some(r) = self.update_state.release().cloned() {
@@ -337,6 +339,7 @@ impl App {
             });
 
         // This PC's update.
+        st.set_from_store(crate::packaged::is());
         st.set_auto_update(self.settings.update_checks);
         let checked = if self.settings.update_checked_at == 0 { "Not checked yet".to_string() } else {
             let mins = (now - self.settings.update_checked_at) / 60_000;
@@ -345,6 +348,7 @@ impl App {
         };
         st.set_upd_note(if matches!(self.update_state, State::UpToDate) { "Up to date" } else { "" }.into());
         let (title, detail, progress, buttons): (String, String, f32, Vec<UpdateButton>) = match &self.update_state {
+            _ if crate::packaged::is() => (format!("Bridge {}", updater::version_label()), "Updated by the Microsoft Store".into(), -1.0, vec![button("Open Store", "store", false)]),
             State::Idle | State::UpToDate => (format!("Bridge {}", updater::version_label()), checked, -1.0, vec![button("Check", "check", false)]),
             State::Checking => ("Checking for updates…".into(), String::new(), -2.0, vec![]),
             State::Available(r) => (format!("Bridge {} is available", r.version), format!("You have {}", updater::current_version()),

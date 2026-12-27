@@ -62,7 +62,7 @@ component GeneralTab inherits VerticalLayout {
             progress: SettingsState.phone-upd-progress; buttons: SettingsState.phone-upd-buttons;
             action(a) => { SettingsState.phone-upd-action(a); }
         }
-        SwitchRow { title: "Check for updates daily"; detail: "Nothing installs until you click"; checked <=> SettingsState.auto-update; toggled => { SettingsState.auto-update-changed(self.checked); } }
+        if !SettingsState.from-store : SwitchRow { title: "Check for updates daily"; detail: "Nothing installs until you click"; checked <=> SettingsState.auto-update; toggled => { SettingsState.auto-update-changed(self.checked); } }
     }
     Card {
         Row { first: true; title: "Activity log"; PillButton { text: "Open"; clicked => { SettingsState.open-log(); } } }

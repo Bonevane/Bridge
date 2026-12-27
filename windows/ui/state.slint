@@ -169,6 +169,7 @@ export global SettingsState {
 
     // Updates: this PC's, and the phone app's (see maintenance.rs).
     // progress: 0..1 shows a bar, -1 hides it, -2 shows "working".
+    in-out property <bool> from-store;       // the Microsoft Store updates this one
     in-out property <bool> auto-update: true;
     in-out property <string> upd-title;
     in-out property <string> upd-detail;

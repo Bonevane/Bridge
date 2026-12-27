@@ -38,8 +38,11 @@ rfd = { version = "0.15", default-features = false, features = ["xdg-portal", "t
 [target.'cfg(windows)'.dependencies]
 # Microsoft's own bindings. Only the namespaces we touch, to keep the build small.
 windows = { version = "0.58", features = [
+    "ApplicationModel",
+    "ApplicationModel_Activation",
     "Foundation",
     "Foundation_Collections",
+    "Storage",
     "Storage_Streams",
     "Devices_Bluetooth",
     "Devices_Bluetooth_Advertisement",
@@ -66,6 +69,7 @@ windows = { version = "0.58", features = [
     "Win32_UI_Shell_Common",
     "Win32_System_JobObjects",
     "Win32_Storage_FileSystem",
+    "Win32_Storage_Packaging_Appx",
     "UI_Notifications",
     "Data_Xml_Dom",
 ] }

@@ -228,3 +228,31 @@ for (size, data) in zip(sizes, pngs) {
 for data in pngs { ico.append(data) }
 write(ico, "\(winDir)/icon.ico")
 print("wrote windows icons")
+
+// The Microsoft Store package's own pictures. The names say when Windows uses
+// each: "scale" for the screen's zoom, "targetsize" for lists and the taskbar,
+// "unplated" for no coloured square behind it.
+func tile(_ wd: Int, _ ht: Int) -> Data {
+    let c = CGContext(data: nil, width: wd, height: ht, bitsPerComponent: 8, bytesPerRow: 0,
+                      space: CGColorSpaceCreateDeviceRGB(),
+                      bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)!
+    c.interpolationQuality = .high
+    c.setFillColor(navyBottom.cgColor)
+    c.fill(CGRect(x: 0, y: 0, width: wd, height: ht))
+    let side = CGFloat(ht) * 0.5
+    drawMark(c, in: CGRect(x: (CGFloat(wd) - side) / 2, y: (CGFloat(ht) - side) / 2, width: side, height: side), color: .white)
+    return NSBitmapImageRep(cgImage: c.makeImage()!).representation(using: .png, properties: [:])!
+}
+let store = "\(winDir)/store"
+for scale in [100, 200] {
+    write(png(50 * scale / 100, winIcon), "\(store)/StoreLogo.scale-\(scale).png")
+    write(png(44 * scale / 100, winIcon), "\(store)/Square44x44Logo.scale-\(scale).png")
+    write(tile(150 * scale / 100, 150 * scale / 100), "\(store)/Square150x150Logo.scale-\(scale).png")
+    write(tile(310 * scale / 100, 150 * scale / 100), "\(store)/Wide310x150Logo.scale-\(scale).png")
+}
+for size in [16, 24, 32, 48, 256] {
+    write(png(size, winIcon), "\(store)/Square44x44Logo.targetsize-\(size).png")
+    write(png(size, winIcon), "\(store)/Square44x44Logo.targetsize-\(size)_altform-unplated.png")
+    write(png(size, winIcon), "\(store)/Square44x44Logo.targetsize-\(size)_altform-lightunplated.png")
+}
+print("wrote Store pictures")

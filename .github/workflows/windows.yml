@@ -156,3 +156,48 @@ jobs:
             windows/target/release/Bridge-LICENSE.txt
             windows/target/release/Bridge-NOTICE.txt
             windows/target/release/adb-NOTICE.txt
+
+  # The same build as a Microsoft Store package. Not signed: the Store does that.
+  store:
+    needs: build
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: Bridge-windows
+          path: built
+      - name: Pack it
+        shell: pwsh
+        run: windows/store/package.ps1 -Files built -Out "$env:RUNNER_TEMP\Bridge-store.msix"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Bridge-store
+          path: ${{ runner.temp }}/Bridge-store.msix
+      - name: Install it and use it
+        shell: powershell
+        run: windows/store/try.ps1 -Package "$env:RUNNER_TEMP\Bridge-store.msix" -Shots "$env:RUNNER_TEMP\shots"
+      # Part of what the Store checks. Its findings are only shown: some don't
+      # apply to desktop programs.
+      - name: Microsoft's own checks
+        if: always()
+        continue-on-error: true
+        shell: powershell
+        run: |
+          $kit = "${env:ProgramFiles(x86)}\Windows Kits\10\App Certification Kit\appcert.exe"
+          if (-not (Test-Path $kit)) { Write-Host "not on this machine"; exit 0 }
+          & $kit reset | Out-Null
+          & $kit test -appxpackagepath "$env:RUNNER_TEMP\try.msix" -reportoutputpath "$env:RUNNER_TEMP\shots\appcert.xml" | Select-Object -Last 5
+          [xml]$r = Get-Content "$env:RUNNER_TEMP\shots\appcert.xml"
+          Write-Host "overall: $($r.REPORT.OVERALL_RESULT)"
+          $r.SelectNodes("//TEST") | ForEach-Object {
+            $result = "$($_.RESULT.InnerText)$($_.RESULT)".Trim()
+            Write-Host "$result  $($_.NAME)"
+            $_.SelectNodes("MESSAGES/MESSAGE") | ForEach-Object { Write-Host "      $($_.TEXT)" }
+          }
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: Bridge-store-screenshots
+          path: ${{ runner.temp }}/shots

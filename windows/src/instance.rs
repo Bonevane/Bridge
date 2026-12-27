@@ -16,7 +16,7 @@ pub fn single_instance() -> Option<ShowEvent> {
         // hand over to a new version during an update (see release_instance).
         let mutex = CreateMutexW(None, true, w!("Local\\Bridge-Bonevane-instance"));
         if GetLastError() == ERROR_ALREADY_EXISTS {
-            if !std::env::args().any(|a| a == "--tray") {
+            if !crate::in_tray() {
                 if let Ok(ev) = OpenEventW(EVENT_MODIFY_STATE, false, w!("Local\\Bridge-Bonevane-show")) {
                     let _ = SetEvent(ev);
                 }

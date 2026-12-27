@@ -34,6 +34,7 @@ mod maintenance;
 #[cfg_attr(target_os = "linux", path = "linux/notify.rs")]
 mod notify;
 mod glass;
+mod packaged;
 mod panel;
 mod phone_windows;
 mod picture;
@@ -428,6 +429,17 @@ impl App {
             if let Some(b) = &self.ble {
                 let _ = b.send_command(&format!("keep {} at={}", if keep { "on" } else { "off" }, self.settings.keep_ready_changed_at));
             }
+        }
+        #[cfg(windows)]
+        if packaged::is() && self.settings.launch_at_login != before.launch_at_login {
+            let on = packaged::set_launch_at_login(self.settings.launch_at_login);
+            if self.settings.launch_at_login && !on {
+                // Switched off in Windows' own list, where only you can undo it.
+                notify::show("Bridge", "Bridge is switched off in Windows' startup list", "Switch it on there. The list just opened.");
+                packaged::open_startup_settings();
+                st.set_launch_at_login(false);
+            }
+            self.settings.launch_at_login = on;
         }
         if self.settings != before {
             self.settings.save();
@@ -1735,6 +1747,15 @@ fn clock(ms: f64) -> String {
     if s >= 3600 { format!("{}:{:02}:{:02}", s / 3600, s / 60 % 60, s % 60) } else { format!("{}:{:02}", s / 60, s % 60) }
 }
 
+/// Started at login: no window until someone asks for one.
+pub(crate) fn in_tray() -> bool {
+    #[cfg(windows)]
+    if packaged::started_at_login() {
+        return true;
+    }
+    std::env::args().any(|a| a == "--tray")
+}
+
 fn main() {
     let show_event = instance::single_instance();
     log::init();
@@ -1748,7 +1769,7 @@ fn main() {
     }
     #[cfg(windows)]
     settings::move_launch_at_login();
-    crate::log!("", "Bridge {VERSION} starting");
+    crate::log!("", "Bridge {VERSION} starting{}", if packaged::is() { ", from the Microsoft Store" } else { "" });
 
     panel::choose_backend();
     let window = PanelWindow::new().expect("panel");
@@ -2117,7 +2138,7 @@ fn main() {
     // --panel opens the panel right away (the build checks take its picture).
     if std::env::args().any(|a| a == "--panel") {
         app.borrow_mut().open_panel();
-    } else if !std::env::args().any(|a| a == "--tray") {
+    } else if !in_tray() {
         app.borrow_mut().open_from_launcher();
     }
     // Started by the previous version at the end of an update: tell it we're
@@ -2128,7 +2149,9 @@ fn main() {
         crate::log!("update", "running {VERSION} after an update");
     }
     // The previous version's files, once it has gone, and old downloads.
-    updater::clean_up_later();
+    if !packaged::is() {
+        updater::clean_up_later();
+    }
     slint::run_event_loop_until_quit().expect("event loop");
     crate::log!("", "quit");
 }

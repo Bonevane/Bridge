@@ -8,7 +8,7 @@
 //!
 //! Unpackaged apps need an AppUserModelID registered in the Start Menu to
 //! toast; this borrows PowerShell's, which works everywhere without an
-//! installer. The toast's events still come to this process while it runs.
+//! installer. From the Store it has its own. The toast's events still come to this process while it runs.
 
 use std::collections::HashMap;
 use std::sync::mpsc::Sender;
@@ -17,13 +17,22 @@ use windows::core::{Interface, HSTRING};
 use windows::Data::Xml::Dom::XmlDocument;
 use windows::Foundation::{IPropertyValue, TypedEventHandler};
 use windows::UI::Notifications::{
-    ToastActivatedEventArgs, ToastDismissalReason, ToastDismissedEventArgs, ToastNotification, ToastNotificationManager,
+    ToastActivatedEventArgs, ToastDismissalReason, ToastDismissedEventArgs, ToastNotification, ToastNotificationManager, ToastNotifier,
 };
 
 use crate::ble::Event;
 
 const APP_ID: &str = "{1AC14E77-02E7-4E5D-B744-2EB1AE5198B7}\\WindowsPowerShell\\v1.0\\powershell.exe";
 const GROUP: &str = "bridge";
+
+/// From the Store, Bridge has a name of its own to show them under.
+fn notifier() -> windows::core::Result<ToastNotifier> {
+    if crate::packaged::is() {
+        ToastNotificationManager::CreateToastNotifier()
+    } else {
+        ToastNotificationManager::CreateToastNotifierWithId(&HSTRING::from(APP_ID))
+    }
+}
 
 /// Toasts on screen, by phone id. Kept so their event handlers stay alive,
 /// and so a toast we remove on the phone's say-so isn't reported back as
@@ -72,7 +81,7 @@ pub fn show_saved(what: &str, folder: &std::path::Path, events: Sender<Event>) {
             let _ = events.send(Event::ShowFolder(folder.clone()));
             Ok(())
         }))?;
-        ToastNotificationManager::CreateToastNotifierWithId(&HSTRING::from(APP_ID))?.Show(&toast)?;
+        notifier()?.Show(&toast)?;
         *SAVED.lock().unwrap() = Some(toast);
         Ok(())
     })();
@@ -125,7 +134,8 @@ pub fn remove(id: u32) {
         return;
     }
     if let Ok(history) = ToastNotificationManager::History() {
-        let _ = history.RemoveGroupedTagWithId(&HSTRING::from(id.to_string()), &HSTRING::from(GROUP), &HSTRING::from(APP_ID));
+        let (tag, group) = (HSTRING::from(id.to_string()), HSTRING::from(GROUP));
+        let _ = if crate::packaged::is() { history.RemoveGroupedTag(&tag, &group) } else { history.RemoveGroupedTagWithId(&tag, &group, &HSTRING::from(APP_ID)) };
     }
 }
 
@@ -193,6 +203,6 @@ fn deliver(xml: &str, id: Option<u32>, events: Option<Sender<Event>>, code: Opti
             }
         }
     }
-    ToastNotificationManager::CreateToastNotifierWithId(&HSTRING::from(APP_ID))?.Show(&toast)?;
+    notifier()?.Show(&toast)?;
     Ok(())
 }

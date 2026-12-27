@@ -39,6 +39,10 @@ impl Credentials {
 
 pub fn data_dir() -> PathBuf {
     #[cfg(windows)]
+    if let Some(dir) = crate::packaged::data_dir() {
+        return dir;
+    }
+    #[cfg(windows)]
     let base = std::env::var_os("APPDATA");
     #[cfg(target_os = "linux")]
     let base = std::env::var_os("XDG_CONFIG_HOME")
